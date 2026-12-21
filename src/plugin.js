@@ -519,7 +519,7 @@ function handleRecoveryStatus(message) {
   }
 }
 
-function planLayout(page, direction, sourceDirection, result) {
+function planLayout(page, direction, sourceDirection, result, rememberedPageDirection = false) {
   const candidates = new Map();
   try {
     const boards = page.proxy.findShapes({ type: "board" });
@@ -543,28 +543,31 @@ function planLayout(page, direction, sourceDirection, result) {
         continue;
       }
       const section = metadata?.layout;
-      const baselineDirection = section ? section.baselineDirection || "ltr" : sourceDirection;
+      const activeSection = section && section.active !== "baseline" ? section : null;
+      const baselineDirection = activeSection
+        ? activeSection.baselineDirection || "ltr"
+        : (section && rememberedPageDirection ? section.baselineDirection || "ltr" : sourceDirection);
       const active = direction === baselineDirection ? "baseline" : "rtl";
       const shape = candidate.shape;
-      const fields = section ? Object.keys(section.baseline) : Object.keys(candidate.current)
+      const fields = activeSection ? Object.keys(activeSection.baseline) : Object.keys(candidate.current)
         .filter(field => candidate.current[field] !== candidate.rtlTarget[field]);
       if (!fields.length) continue;
       const parentId = fields.includes("parentOffsetX") ? shape.parent?.id : undefined;
       if (fields.includes("parentOffsetX") && !isValidId(parentId)
-          || section?.parentId && section.parentId !== parentId) {
+          || activeSection?.parentId && activeSection.parentId !== parentId) {
         result.layoutConflicts += 1;
         continue;
       }
-      const current = managedValues(shape, section?.lastWritten
+      const current = managedValues(shape, activeSection?.lastWritten
         ?? Object.fromEntries(fields.map(field => [field, candidate.current[field]])), "layout");
       const rtlTarget = Object.fromEntries(fields.map(field => {
         let target = candidate.rtlTarget[field];
         if (field === "x" && Object.hasOwn(candidate.rtlTarget, "parentOffsetX")) {
           target = shape.parent.x + candidate.rtlTarget.parentOffsetX;
         }
-        return [field, target ?? section?.rtlTarget[field]];
+        return [field, target ?? activeSection?.rtlTarget[field]];
       }));
-      const planned = rtlMetadata.planTransition(section, "layout", current, rtlTarget,
+      const planned = rtlMetadata.planTransition(activeSection, "layout", current, rtlTarget,
         active, baselineDirection === "rtl" ? baselineDirection : undefined, parentId);
       if (planned.conflict) {
         result.layoutConflicts += 1;
@@ -591,7 +594,7 @@ function planPageDirection(page, layers, direction, result) {
   const inferred = (isDirection(previous) ? previous : previous.split(":")[1])
     || inferLayoutDirection(layers, allPageShapes(page.proxy));
   const source = isDirection(inferred) ? inferred : oppositeDirection(direction);
-  planLayout(page, direction, source, result);
+  planLayout(page, direction, source, result, Boolean(previous));
   return { pageId: page.id, previous, direction, pending: `pending:${source}:${direction}` };
 }
 
@@ -736,10 +739,12 @@ function planTextDirection(pageId, layer, direction, result) {
         result.styleUnsupported += 1;
         return;
       }
-      if (current.direction === direction
-          && (!metadata?.textStyle || metadata.textStyle.active === "baseline")) return;
-      const planned = rtlMetadata.planTransition(metadata?.textStyle, "textStyle", current,
-        rtlTextStyle(current, true), direction);
+      const section = metadata?.textStyle;
+      const activeSection = section && section.active !== "baseline" ? section : null;
+      if (current.direction === direction && !activeSection) return;
+      const targetActive = activeSection?.baseline.direction === direction ? "baseline" : direction;
+      const planned = rtlMetadata.planTransition(activeSection, "textStyle", current,
+        rtlTextStyle(current, true), targetActive);
       if (planned.conflict) result.styleConflicts += 1;
       else if (planned.operation) result.styleOperations.push({
         pageId, shapeId: layer.id, ...planned.operation
