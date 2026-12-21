@@ -1302,3 +1302,215 @@ test('Restore continues to read absolute positions recorded by older versions', 
   assert.equal(app.restore().layoutsRestored, 1);
   assert.deepEqual([child.x, child.constraintsHorizontal], [120, 'left']);
 });
+
+test('layout fields added while at baseline are mirrored on the next RTL switch and restored cleanly', () => {
+  const flexChild = withPluginData({ id: fixtureId('child'),
+    layoutChild: { absolute: false, marginType: 'simple', leftMargin: 0, rightMargin: 0, alignSelf: 'center' } });
+  const flexBoard = withPluginData({ id: fixtureId('board'), x: 20, width: 100,
+    constraintsHorizontal: 'center',
+    flex: { dir: 'column', alignItems: 'start', leftPadding: 0, rightPadding: 0 },
+    children: [flexChild] });
+  const plainChild = withPluginData({ id: fixtureId('child'), x: 20, width: 30,
+    constraintsHorizontal: 'center', children: [] });
+  const outer = withPluginData({ id: fixtureId('board'), x: 0, width: 200,
+    children: [flexBoard, plainChild] });
+  flexBoard.parent = outer;
+  flexChild.parent = flexBoard;
+  plainChild.parent = outer;
+  const app = runtime([boardPage(outer, flexBoard, flexChild, plainChild)]);
+
+  assert.equal(app.switchDirection('rtl').layoutConflicts, 0);
+  assert.equal(app.switchDirection('ltr', { requestId: 2 }).layoutConflicts, 0);
+  assert.equal(JSON.parse(flexBoard.getPluginData('localization.rtl.v1')).layout.active, 'baseline');
+
+  // Add new asymmetric layout fields while back at baseline.
+  flexBoard.flex.leftPadding = 4;
+  flexBoard.flex.rightPadding = 16;
+  flexChild.layoutChild.marginType = 'multiple';
+  flexChild.layoutChild.leftMargin = 6;
+  flexChild.layoutChild.rightMargin = 18;
+  flexChild.layoutChild.alignSelf = 'start';
+  plainChild.constraintsHorizontal = 'left';
+
+  const nextRtl = app.switchDirection('rtl', { requestId: 3 });
+  assert.equal(nextRtl.failed, 0);
+  assert.equal(nextRtl.layoutConflicts, 0);
+  assert.deepEqual([flexBoard.flex.leftPadding, flexBoard.flex.rightPadding], [16, 4]);
+  assert.deepEqual([flexChild.layoutChild.leftMargin, flexChild.layoutChild.rightMargin,
+    flexChild.layoutChild.alignSelf], [18, 6, 'end']);
+  assert.deepEqual([plainChild.x, plainChild.constraintsHorizontal], [150, 'right']);
+
+  const reversed = app.switchDirection('ltr', { requestId: 4 });
+  assert.equal(reversed.layoutConflicts, 0);
+  assert.deepEqual([flexBoard.flex.leftPadding, flexBoard.flex.rightPadding], [4, 16]);
+  assert.deepEqual([flexChild.layoutChild.leftMargin, flexChild.layoutChild.rightMargin,
+    flexChild.layoutChild.alignSelf], [6, 18, 'start']);
+  assert.deepEqual([plainChild.x, plainChild.constraintsHorizontal], [20, 'left']);
+
+  app.switchDirection('rtl', { requestId: 5 });
+  const restored = app.restore({ requestId: 6 });
+  assert.equal(restored.layoutConflicts, 0);
+  assert.deepEqual([flexBoard.flex.leftPadding, flexBoard.flex.rightPadding], [4, 16]);
+  assert.deepEqual([flexChild.layoutChild.leftMargin, flexChild.layoutChild.rightMargin,
+    flexChild.layoutChild.alignSelf], [6, 18, 'start']);
+  assert.deepEqual([plainChild.x, plainChild.constraintsHorizontal], [20, 'left']);
+});
+
+test('changing column flex to row flex or removing flex at baseline does not fail or mutate row alignItems', () => {
+  const flex = { dir: 'column', alignItems: 'start', leftPadding: 0, rightPadding: 0 };
+  const nestedFlex = { dir: 'column', alignItems: 'start', leftPadding: 0, rightPadding: 0 };
+  const nested = withPluginData({ id: fixtureId('nested'), x: 20, width: 60,
+    constraintsHorizontal: 'left', flex: nestedFlex, children: [] });
+  const board = withPluginData({ id: fixtureId('board'), x: 0, width: 200,
+    flex, children: [nested] });
+  nested.parent = board;
+  const app = runtime([boardPage(board, nested)]);
+
+  app.switchDirection('rtl');
+  assert.equal(flex.alignItems, 'end');
+  assert.equal(nestedFlex.alignItems, 'end');
+  app.switchDirection('ltr', { requestId: 2 });
+  assert.equal(flex.alignItems, 'start');
+  assert.equal(nestedFlex.alignItems, 'start');
+
+  // Switch column flex to row flex on top-level board and remove flex on nested board while at baseline.
+  flex.dir = 'row';
+  nested.flex = null;
+
+  const rtl = app.switchDirection('rtl', { requestId: 3 });
+  assert.equal(rtl.failed, 0);
+  assert.equal(rtl.layoutFailed, 0);
+  assert.equal(rtl.layoutConflicts, 0);
+  assert.equal(flex.dir, 'row-reverse');
+  assert.equal(flex.alignItems, 'start', 'row alignItems is vertical and must not be mutated');
+  assert.deepEqual([nested.x, nested.constraintsHorizontal], [20, 'left'],
+    'nested flex child with removed flex has no mirrorable fields while parent is flex');
+
+  assert.equal(app.switchDirection('ltr', { requestId: 4 }).failed, 0);
+  assert.equal(flex.dir, 'row');
+  assert.equal(flex.alignItems, 'start');
+
+  // Removing flex on the top-level board leaves no mirrorable fields on board and mirrors nested as a plain child.
+  board.flex = null;
+  const withoutFlex = app.switchDirection('rtl', { requestId: 5 });
+  assert.equal(withoutFlex.failed, 0);
+  assert.equal(withoutFlex.layoutFailed, 0);
+  assert.equal(withoutFlex.layoutConflicts, 0);
+  assert.deepEqual([nested.x, nested.constraintsHorizontal], [120, 'right']);
+  assert.equal(app.switchDirection('ltr', { requestId: 6 }).failed, 0);
+  assert.deepEqual([nested.x, nested.constraintsHorizontal], [20, 'left']);
+  assert.equal(app.errors.length, 0);
+});
+
+test('reversing text direction returns textStyle to baseline so later manual edits do not conflict', () => {
+  const ltrLayer = rtlText('Untagged', 'Hello', 'left');
+  const rtlLayer = rtlText('Untagged RTL', 'مرحبا', 'right');
+  rtlLayer.direction = 'rtl';
+  const app = runtime([page(ltrLayer, rtlLayer)]);
+
+  // Native LTR: LTR -> RTL -> LTR returns active to baseline.
+  app.switchDirection('rtl');
+  assert.deepEqual([ltrLayer.direction, ltrLayer.align], ['rtl', 'right']);
+  assert.equal(JSON.parse(ltrLayer.getPluginData('localization.rtl.v1')).textStyle.active, 'rtl');
+  app.switchDirection('ltr', { requestId: 2 });
+  assert.deepEqual([ltrLayer.direction, ltrLayer.align], ['ltr', 'left']);
+  assert.equal(JSON.parse(ltrLayer.getPluginData('localization.rtl.v1')).textStyle.active, 'baseline');
+
+  // Native RTL: RTL -> LTR -> RTL returns active to baseline.
+  assert.deepEqual([rtlLayer.direction, rtlLayer.align], ['ltr', 'left']);
+  assert.equal(JSON.parse(rtlLayer.getPluginData('localization.rtl.v1')).textStyle.active, 'ltr');
+  app.switchDirection('rtl', { requestId: 3 });
+  assert.deepEqual([rtlLayer.direction, rtlLayer.align], ['rtl', 'right']);
+  assert.equal(JSON.parse(rtlLayer.getPluginData('localization.rtl.v1')).textStyle.active, 'baseline');
+  app.switchDirection('ltr', { requestId: 4 });
+  assert.equal(JSON.parse(ltrLayer.getPluginData('localization.rtl.v1')).textStyle.active, 'baseline');
+
+  // Manual alignment edit while at baseline on native LTR layer succeeds on next RTL switch.
+  ltrLayer.align = 'center';
+  const reRtl = app.switchDirection('rtl', { requestId: 5 });
+  assert.equal(reRtl.styleConflicts, 0);
+  assert.deepEqual([ltrLayer.direction, ltrLayer.align], ['rtl', 'center']);
+
+  // External edit while actively mirrored (not at baseline) is still rejected as a conflict.
+  ltrLayer.align = 'left';
+  const conflict = app.switchDirection('ltr', { requestId: 6 });
+  assert.equal(conflict.styleConflicts, 1);
+  assert.deepEqual([ltrLayer.direction, ltrLayer.align], ['rtl', 'left']);
+
+  // Manual direction edit while at baseline rebases cleanly in the opposite direction.
+  const flipped = rtlText('Manual flip', 'Hello', 'left');
+  const flippedApp = runtime([page(flipped)]);
+  flippedApp.switchDirection('rtl');
+  flippedApp.switchDirection('ltr', { requestId: 2 });
+  flipped.direction = 'rtl';
+  flipped.align = 'right';
+  const toLtr = flippedApp.switchDirection('ltr', { requestId: 3 });
+  assert.equal(toLtr.styleConflicts, 0);
+  assert.equal(toLtr.styled, 1);
+  assert.deepEqual([flipped.direction, flipped.align], ['ltr', 'left']);
+  assert.equal(flippedApp.restore({ requestId: 4 }).stylesRestored, 1);
+  assert.deepEqual([flipped.direction, flipped.align], ['rtl', 'right']);
+});
+
+test('layout baselineDirection stays consistent across partial Restore, full Restore, and reparenting at baseline', () => {
+  const edited = withPluginData({ id: fixtureId('edited'), x: 20, width: 30,
+    constraintsHorizontal: 'left', children: [] });
+  const untouched = withPluginData({ id: fixtureId('untouched'), x: 20, width: 30,
+    constraintsHorizontal: 'left', children: [] });
+  const boardA = withPluginData({ id: fixtureId('board-a'), x: 0, width: 200,
+    children: [edited, untouched] });
+  const boardB = withPluginData({ id: fixtureId('board-b'), x: 300, width: 200, children: [] });
+  edited.parent = boardA;
+  untouched.parent = boardA;
+  const root = { id: fixtureId('root'), x: 0 };
+  boardA.parent = root;
+  boardB.parent = root;
+  const shapes = [boardA, boardB, edited, untouched];
+  const multiBoardPage = { root,
+    findShapes(criteria) {
+      if (!criteria) return shapes;
+      return criteria.type === 'board' ? [boardA, boardB] : [];
+    },
+    getShapeById(id) { return shapes.find(shape => shape.id === id) || null; } };
+  const app = runtime([multiBoardPage]);
+
+  // Partial Restore leaves page-direction="rtl" while untouched returns to its LTR baseline.
+  app.switchDirection('rtl');
+  assert.deepEqual([edited.x, untouched.x], [150, 150]);
+  edited.x = 140;
+  const partialRestore = app.restore({ requestId: 2 });
+  assert.equal(partialRestore.layoutConflicts, 1);
+  assert.equal(partialRestore.layoutsRestored, 1);
+  assert.equal(untouched.x, 20);
+  assert.equal(multiBoardPage.getPluginData('localization.page-direction.v1'), 'rtl');
+
+  // Switching to LTR must keep untouched at its LTR baseline instead of flipping it to RTL.
+  const toLtr = app.switchDirection('ltr', { requestId: 3 });
+  assert.equal(toLtr.layoutConflicts, 1);
+  assert.equal(untouched.x, 20);
+
+  // Reparenting untouched while at baseline does not trigger a stale parentId conflict.
+  boardA.children = [edited];
+  boardB.children = [untouched];
+  untouched.parent = boardB;
+  untouched.x = 320;
+  const toRtl = app.switchDirection('rtl', { requestId: 4 });
+  assert.equal(toRtl.layoutConflicts, 1, 'only the externally edited shape conflicts');
+  assert.equal(untouched.x, 450);
+
+  // After a full Restore on a board-only page (auto direction), Switch to LTR mirrors from current geometry.
+  const soloChild = withPluginData({ id: fixtureId('solo'), x: 20, width: 30,
+    constraintsHorizontal: 'left', children: [] });
+  const soloBoard = withPluginData({ id: fixtureId('solo-board'), x: 0, width: 200, children: [soloChild] });
+  soloChild.parent = soloBoard;
+  const soloApp = runtime([boardPage(soloBoard, soloChild)]);
+  soloApp.switchDirection('rtl');
+  assert.equal(soloChild.x, 150);
+  soloApp.restore({ requestId: 2 });
+  assert.equal(soloChild.x, 20);
+  const mirrorToLtr = soloApp.switchDirection('ltr', { requestId: 3 });
+  assert.equal(mirrorToLtr.layoutConflicts, 0);
+  assert.equal(soloChild.x, 150);
+  assert.equal(soloApp.restore({ requestId: 4 }).layoutsRestored, 1);
+  assert.equal(soloChild.x, 20);
+});
