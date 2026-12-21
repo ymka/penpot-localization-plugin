@@ -1514,3 +1514,236 @@ test('layout baselineDirection stays consistent across partial Restore, full Res
   assert.equal(soloApp.restore({ requestId: 4 }).layoutsRestored, 1);
   assert.equal(soloChild.x, 20);
 });
+
+test('non-finite child geometry is isolated per shape without aborting later boards or leaving pending page state', () => {
+  const root = { id: fixtureId('root'), x: 0 };
+  const badChild = withPluginData({ id: fixtureId('bad-child'), x: Number.NaN, width: 30,
+    constraintsHorizontal: 'left', children: [] });
+  const infChild = withPluginData({ id: fixtureId('inf-child'), x: 10, width: Number.POSITIVE_INFINITY,
+    constraintsHorizontal: 'right', children: [] });
+  const siblingChild = withPluginData({ id: fixtureId('sibling'), x: 20, width: 30,
+    constraintsHorizontal: 'left', children: [] });
+  const boardA = withPluginData({ id: fixtureId('board-a'), x: 0, width: 200, parent: root,
+    children: [badChild, infChild, siblingChild] });
+  badChild.parent = boardA;
+  infChild.parent = boardA;
+  siblingChild.parent = boardA;
+
+  const laterChild = withPluginData({ id: fixtureId('later'), x: 320, width: 40,
+    constraintsHorizontal: 'left', children: [] });
+  const boardB = withPluginData({ id: fixtureId('board-b'), x: 300, width: 200, parent: root,
+    children: [laterChild] });
+  laterChild.parent = boardB;
+
+  const label = rtlText();
+  const shapes = [boardA, badChild, infChild, siblingChild, boardB, laterChild, label];
+  const multiBoardPage = { root,
+    findShapes(criteria) {
+      if (!criteria) return shapes;
+      if (criteria.type === 'board') return [boardA, boardB];
+      return [label];
+    },
+    getShapeById(id) { return shapes.find(shape => shape.id === id) || null; } };
+  const app = runtime([multiBoardPage]);
+
+  const rtl = app.switchDirection('rtl');
+  assert.equal(rtl.failedPages, 0);
+  assert.equal(rtl.failed, 0);
+  assert.equal(rtl.layoutFailed, 0);
+  assert.equal(rtl.layoutUnsupported, 2);
+  assert.equal(rtl.layoutSkipped, 2);
+  assert.equal(rtl.layoutStateComplete, true);
+  assert.equal(multiBoardPage.getPluginData('localization.page-direction.v1'), 'rtl');
+  assert.equal(Number.isNaN(badChild.x), true);
+  assert.equal(badChild.constraintsHorizontal, 'left');
+  assert.equal(infChild.x, 10);
+  assert.equal(infChild.constraintsHorizontal, 'right');
+  assert.deepEqual([siblingChild.x, siblingChild.constraintsHorizontal], [150, 'right']);
+  assert.deepEqual([laterChild.x, laterChild.constraintsHorizontal], [440, 'right']);
+  assert.equal(label.direction, 'rtl');
+
+  const restored = app.restore({ requestId: 2 });
+  assert.equal(restored.failedPages, 0);
+  assert.equal(restored.layoutConflicts, 0);
+  assert.equal(restored.layoutsRestored, 2);
+  assert.deepEqual([siblingChild.x, siblingChild.constraintsHorizontal], [20, 'left']);
+  assert.deepEqual([laterChild.x, laterChild.constraintsHorizontal], [320, 'left']);
+  assert.equal(label.direction, 'ltr');
+  assert.equal(multiBoardPage.getPluginData('localization.page-direction.v1'), 'auto');
+});
+
+test('page-level layout traversal error aborts that page without partial writes or pending direction', () => {
+  const root = { id: fixtureId('root'), x: 0 };
+  const childA = withPluginData({ id: fixtureId('child-a'), x: 20, width: 30,
+    constraintsHorizontal: 'left', children: [] });
+  const boardA = withPluginData({ id: fixtureId('board-a'), x: 0, width: 200, parent: root,
+    children: [childA] });
+  childA.parent = boardA;
+  const boardB = withPluginData({ id: fixtureId('board-b'), x: 300, width: 200, parent: root,
+    get children() { throw new Error('host traversal crash'); } });
+  const label = rtlText();
+  const shapes = [boardA, childA, boardB, label];
+  const brokenPage = { root,
+    findShapes(criteria) {
+      if (!criteria) return shapes;
+      if (criteria.type === 'board') return [boardA, boardB];
+      return [label];
+    },
+    getShapeById(id) { return shapes.find(shape => shape.id === id) || null; } };
+  const app = runtime([brokenPage]);
+
+  const result = app.switchDirection('rtl');
+  assert.equal(result.failedPages, 1);
+  assert.equal(result.mirrored, 0);
+  assert.equal(result.styled, 0);
+  assert.equal(childA.x, 20);
+  assert.equal(childA.constraintsHorizontal, 'left');
+  assert.equal(label.direction, 'ltr');
+  assert.equal(brokenPage.getPluginData('localization.page-direction.v1'), '');
+  assert.deepEqual(app.history, []);
+});
+
+test('sameRecord compares plain records regardless of key insertion order and rejects non-finite numbers', () => {
+  const sandbox = {
+    penpot: {
+      ui: { open() {}, onMessage() {}, sendMessage() {} }
+    },
+    TextEncoder,
+    setTimeout,
+    clearTimeout,
+    console: { error() {} }
+  };
+  vm.runInNewContext(code, sandbox);
+  const { sameRecord } = sandbox;
+
+  assert.equal(sameRecord({ x: 10, constraintsHorizontal: 'left' },
+    { constraintsHorizontal: 'left', x: 10 }), true);
+  assert.equal(sameRecord(
+    { active: 'rtl', baseline: { parentOffsetX: 0.1 + 0.2, constraintsHorizontal: 'left' } },
+    { baseline: { constraintsHorizontal: 'left', parentOffsetX: 0.3 }, active: 'rtl' }
+  ), true);
+  assert.equal(sameRecord({ parentOffsetX: 10 }, { parentOffsetX: 10.00005 }), true);
+  assert.equal(sameRecord({ parentOffsetX: 10 }, { parentOffsetX: 10.001 }), false);
+  assert.equal(sameRecord({ parentOffsetX: Number.NaN }, { parentOffsetX: Number.NaN }), false);
+  assert.equal(sameRecord({ parentOffsetX: Number.POSITIVE_INFINITY },
+    { parentOffsetX: Number.POSITIVE_INFINITY }), false);
+  assert.equal(sameRecord({ toString: 'a' }, {}), false);
+  assert.equal(sameRecord(['a', 'b'], ['a', 'b']), true);
+  assert.equal(sameRecord(['a', 'b'], ['b', 'a']), false);
+
+  // End-to-end metadata with reordered keys across baseline, rtlTarget, and lastWritten.
+  const child = withPluginData({ id: fixtureId('child'), x: 150, width: 30,
+    constraintsHorizontal: 'right', children: [] });
+  const board = withPluginData({ id: fixtureId('board'), x: 0, width: 200, children: [child] });
+  child.parent = board;
+  child.setPluginData('localization.rtl.v1', JSON.stringify({
+    version: 1,
+    layout: {
+      lastWritten: { constraintsHorizontal: 'right', parentOffsetX: 150 },
+      rtlTarget: { constraintsHorizontal: 'right', parentOffsetX: 150 },
+      baseline: { parentOffsetX: 20, constraintsHorizontal: 'left' },
+      parentId: board.id,
+      active: 'rtl'
+    }
+  }));
+  const current = boardPage(board, child);
+  current.setPluginData = withPluginData(current).setPluginData;
+  current.setPluginData('localization.page-direction.v1', 'rtl');
+  const app = runtime([current]);
+
+  const idempotent = app.switchDirection('rtl');
+  assert.equal(idempotent.failed, 0);
+  assert.equal(idempotent.layoutConflicts, 0);
+  assert.equal(idempotent.mirrored, 0);
+
+  const restored = app.restore({ requestId: 2 });
+  assert.equal(restored.failed, 0);
+  assert.equal(restored.layoutConflicts, 0);
+  assert.equal(restored.layoutsRestored, 1);
+  assert.deepEqual([child.x, child.constraintsHorizontal], [20, 'left']);
+});
+
+test('fractional parent and child coordinates tolerate IEEE-754 drift without false readback failures or Restore conflicts', () => {
+  let childX = 0.7;
+  let constraintsHorizontal = 'left';
+  let failConstraints = false;
+  const child = withPluginData({
+    id: fixtureId('frac-child'),
+    width: 0.2,
+    children: [],
+    get x() { return childX; },
+    // Simulate host subpixel rounding (6 decimal places, so 0.1 + 0.2 reads back as 0.3).
+    set x(value) { childX = Math.round(value * 1e6) / 1e6; },
+    get constraintsHorizontal() { return constraintsHorizontal; },
+    set constraintsHorizontal(value) {
+      if (failConstraints) throw new Error('constraints rejected');
+      constraintsHorizontal = value;
+    }
+  });
+  const board = withPluginData({ id: fixtureId('frac-board'), x: 0.1, width: 1.0, children: [child] });
+  child.parent = board;
+  const current = boardPage(board, child);
+  const app = runtime([current]);
+
+  // 0.1 + 0.2 = 0.30000000000000004 writes and reads back as 0.3 without readback failure.
+  const rtl = app.switchDirection('rtl');
+  assert.equal(rtl.failed, 0);
+  assert.equal(rtl.layoutFailed, 0);
+  assert.equal(rtl.layoutConflicts, 0);
+  assert.equal(rtl.mirrored, 1);
+  assert.equal(child.x, 0.3);
+  assert.equal(child.constraintsHorizontal, 'right');
+  assert.equal(current.getPluginData('localization.page-direction.v1'), 'rtl');
+
+  // Moving the parent board by a fractional offset introducing 1-ULP drift does not break Restore.
+  board.x = 0.1 + 0.2;
+  childX = 0.5;
+  const restored = app.restore({ requestId: 2 });
+  assert.equal(restored.failed, 0);
+  assert.equal(restored.layoutFailed, 0);
+  assert.equal(restored.layoutConflicts, 0);
+  assert.equal(restored.layoutsRestored, 1);
+  assert.ok(Math.abs(child.x - (board.x + 0.6)) <= 1e-4);
+  assert.equal(child.constraintsHorizontal, 'left');
+
+  // Reversing to LTR after fractional parent movement also succeeds cleanly.
+  board.x = 0.1;
+  childX = 0.7;
+  assert.equal(app.switchDirection('rtl', { requestId: 3 }).failed, 0);
+  board.x = 0.1 + 0.2;
+  childX = 0.5;
+  const reversed = app.switchDirection('ltr', { requestId: 4 });
+  assert.equal(reversed.failed, 0);
+  assert.equal(reversed.layoutConflicts, 0);
+  assert.equal(reversed.mirrored, 1);
+  assert.ok(Math.abs(child.x - (board.x + 0.6)) <= 1e-4);
+
+  // Genuine external edits beyond 1e-4 are still detected as layout conflicts.
+  board.x = 0.1;
+  childX = 0.7;
+  assert.equal(app.switchDirection('rtl', { requestId: 5 }).failed, 0);
+  childX = 0.31;
+  const conflict = app.restore({ requestId: 6 });
+  assert.equal(conflict.layoutConflicts, 1);
+  assert.equal(conflict.layoutsRestored, 0);
+  assert.equal(child.x, 0.31);
+
+  // Retrying a pending-rtl shape whose parentOffsetX incurred IEEE-754 drift succeeds cleanly.
+  childX = 0.7;
+  constraintsHorizontal = 'left';
+  child.setPluginData('localization.rtl.v1', '');
+  current.setPluginData('localization.page-direction.v1', '');
+  failConstraints = true;
+  const partial = app.switchDirection('rtl', { requestId: 7 });
+  assert.equal(partial.layoutFailed, 1);
+  assert.equal(child.x, 0.3);
+  assert.equal(child.constraintsHorizontal, 'left');
+  failConstraints = false;
+  board.x = 0.1 + 0.2;
+  childX = 0.5;
+  const retried = app.switchDirection('rtl', { requestId: 8 });
+  assert.equal(retried.failed, 0);
+  assert.equal(retried.layoutConflicts, 0);
+  assert.equal(retried.layoutStateComplete, true);
+  assert.equal(child.constraintsHorizontal, 'right');
+});
