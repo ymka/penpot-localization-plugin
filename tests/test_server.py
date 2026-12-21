@@ -47,7 +47,7 @@ class ServerTests(unittest.TestCase):
 
     def test_private_paths_and_directory_listing_are_denied(self):
         for path in ("/", "/plugin/", "/plugin/manifest.json", "/.git/config",
-                     "/.env", "/README.md", "/server.py", "/translations.local.json",
+                     "/.agents/hooks.json", "/.env", "/README.md", "/server.py", "/translations.local.json",
                      "/translations.json", "/translations.json?v=123", "/../manifest.json",
                      "/%2e%2e/manifest.json", "/%2egit/config"):
             with self.subTest(path=path):
