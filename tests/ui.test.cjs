@@ -138,7 +138,12 @@ async function ui(data, options = {}) {
       set(value) { currentFile = normalizeFile(value); }
     }
   });
-  vm.runInNewContext(pluginScript, { penpot, TextEncoder, setTimeout, clearTimeout, console: { error() {} } });
+  vm.runInNewContext(pluginScript, {
+    penpot, TextEncoder,
+    setTimeout: options.setTimeout || setTimeout,
+    clearTimeout: options.clearTimeout || clearTimeout,
+    console: { error() {} }
+  });
   const document = { activeElement: null, getElementById: id => elements.get(id) };
   for (const element of elements.values()) {
     element.focus = () => { document.activeElement = element; };
@@ -154,7 +159,7 @@ async function ui(data, options = {}) {
   await new Promise(resolve => setImmediate(resolve));
   const app = { elements, events, parent, messages, storageRequests, contextRequests,
     recoveryRequests, storage,
-    penpot, document, historyEvents };
+    penpot, penpotEvents, document, historyEvents };
   if (data !== undefined) await importFile(app, JSON.stringify(data));
   return app;
 }
@@ -206,6 +211,7 @@ test('status ignores foreign windows and displays parent warnings as text', asyn
     layoutFailureReasons: { alignment: 0, constraints: 1, flexDirection: 0, margins: 0,
       metadata: 0, padding: 0, position: 1, target: 0 },
     rtl: false, layoutMirrored: false, layoutStateComplete: true,
+    scopeDirection: 'ltr', pageId: app.penpot.currentPage.id,
     historyFailed: false, restoreAvailable: true };
   app.events.message({ source: {}, data: result });
   assert.equal(status.textContent, initial);
@@ -1037,11 +1043,17 @@ test('restore locks controls and ignores malformed, stale and foreign replies', 
   assert.match(app.elements.get('status').textContent, /Invalid restore result/);
   assert.equal(app.elements.get('scope').disabled, false);
   assert.equal(app.elements.get('restore').disabled, false);
+
+  app.elements.get('restore').listeners.click();
+  app.events.message({ source: app.parent, data: { ...replies[1], scopeDirection: 'sideways' } });
+  assert.match(app.elements.get('status').textContent, /Invalid restore result/);
+  assert.equal(app.elements.get('restore').disabled, false);
 });
 
 test('malformed matching results release controls with an error instead of showing false success', async () => {
   for (const malformed of [{ ok: 'true' }, { changed: -1 }, { skipped: -1 }, { missing: null },
-    { missing: [42] }, { language: 'FR' }]) {
+    { missing: [42] }, { language: 'FR' }, { scopeDirection: 'sideways' }, { pageId: '' },
+    { scopeDirection: 'ltr', pageId: null }, { scopeDirection: null, pageId: 'page-1' }]) {
     const replies = [];
     const app = await ui({ EN: {} }, { holdApplyReplies: replies });
     app.elements.get('language').value = 'EN';
@@ -1605,4 +1617,215 @@ test('an incomplete direction switch exposes its retry and completes after metad
   assert.equal(button.textContent, 'Switch to LTR');
   assert.equal(button.disabled, false);
   assert.deepEqual([title.direction, title.x], ['rtl', 150]);
+});
+
+function createFakeTimers() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimeout(fn, delay = 0) {
+      const id = nextId++;
+      timers.set(id, { fn, runAt: now + delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    advance(ms) {
+      const target = now + ms;
+      while (true) {
+        let next = null;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.runAt <= target && (!next || entry.runAt < next.entry.runAt)) {
+            next = { id, entry };
+          }
+        }
+        if (!next) break;
+        now = next.entry.runAt;
+        timers.delete(next.id);
+        next.entry.fn();
+      }
+      now = target;
+    }
+  };
+}
+
+test('multi-page file-scoped Apply, Direction Switch, and Restore run zero recovery-status-request scans and update directionContext inline', async () => {
+  const timers = createFakeTimers();
+  const pages = [directionalPage('ltr'), directionalPage('ltr'), directionalPage('ltr')];
+  const app = await ui({ ar: { title: 'مرحبا' } }, {
+    currentPage: pages[0].page,
+    pages: pages.map(item => item.page),
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout
+  });
+  const directionStatus = app.elements.get('direction-status');
+  const statusHistory = [];
+  let currentStatusText = directionStatus.textContent;
+  Object.defineProperty(directionStatus, 'textContent', {
+    get() { return currentStatusText; },
+    set(value) { currentStatusText = value; statusHistory.push(value); }
+  });
+
+  app.elements.get('scope').value = 'file';
+  app.elements.get('scope').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  statusHistory.length = 0;
+  const recoveryCountAfterScope = app.recoveryRequests.length;
+
+  // 1. File-scoped Arabic Apply updates directionContext to Mixed with zero recovery-status-request scans.
+  app.elements.get('language').value = 'ar';
+  app.elements.get('language').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  timers.advance(1000);
+  assert.equal(app.recoveryRequests.length, recoveryCountAfterScope);
+  assert.equal(directionStatus.textContent, 'Mixed direction.');
+  assert.equal(statusHistory.some(text => /Checking direction|Conversion incomplete/.test(text)), false);
+
+  // 2. File-scoped Direction Switch across 3 pages emits zero mid- or post-mutation recovery-status-request scans.
+  statusHistory.length = 0;
+  app.elements.get('target-direction').value = 'rtl';
+  app.elements.get('target-direction').listeners.change();
+  app.elements.get('switch-direction').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  timers.advance(1000);
+  assert.equal(app.recoveryRequests.length, recoveryCountAfterScope);
+  assert.equal(directionStatus.textContent, 'Direction: RTL');
+  assert.equal(app.elements.get('switch-direction').textContent, 'Switch to LTR');
+  assert.equal(pages.every(item => item.title.x === 150 && item.title.direction === 'rtl'), true);
+  assert.equal(statusHistory.some(text => /Checking direction|Conversion incomplete/.test(text)), false);
+
+  // 3. File-scoped Restore across 3 pages emits zero mid- or post-mutation recovery-status-request scans.
+  statusHistory.length = 0;
+  app.elements.get('restore').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  timers.advance(1000);
+  assert.equal(app.recoveryRequests.length, recoveryCountAfterScope);
+  assert.equal(directionStatus.textContent, 'Direction: LTR');
+  assert.equal(app.elements.get('switch-direction').textContent, 'Switch to RTL');
+  assert.equal(app.elements.get('restore').disabled, true);
+  assert.equal(pages.every(item => item.title.x === 20 && item.title.direction === 'ltr'), true);
+  assert.equal(statusHistory.some(text => /Checking direction|Conversion incomplete/.test(text)), false);
+});
+
+test('UI ignores design-context-changed while mutating and falls back to recovery-status-request on context drift or error', async () => {
+  const applyReplies = [];
+  const { page } = directionalPage('ltr');
+  const app = await ui({ EN: { title: 'Hello' } }, {
+    currentPage: page,
+    holdApplyReplies: applyReplies
+  });
+  const countBefore = app.recoveryRequests.length;
+  app.elements.get('language').value = 'EN';
+  app.elements.get('language').listeners.change();
+  assert.equal(applyReplies.length, 1);
+
+  // Mid-mutation context-changed notifications are ignored while busy.
+  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'navigation' } });
+  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'contentsave' } });
+  assert.equal(app.recoveryRequests.length, countBefore);
+
+  // A null direction snapshot (context drifted during async mutation) triggers a resync scan.
+  app.events.message({
+    source: app.parent,
+    data: { ...applyReplies[0], scopeDirection: null, pageId: null }
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.recoveryRequests.length, countBefore + 1);
+  assert.equal(app.elements.get('direction-status').textContent, 'Direction: LTR');
+  assert.doesNotMatch(app.elements.get('status').textContent, /Invalid localization result/);
+
+  // A design-context-changed arriving during an import with no retained language refreshes after load.
+  let finishImport;
+  const countBeforeImport = app.recoveryRequests.length;
+  const pendingImport = importFile(app, '{}', {
+    arrayBuffer: () => new Promise(resolve => { finishImport = resolve; })
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'navigation' } });
+  assert.equal(app.recoveryRequests.length, countBeforeImport);
+  finishImport(new TextEncoder().encode('{"FR":{"title":"Bonjour"}}').buffer);
+  await pendingImport;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.recoveryRequests.length, countBeforeImport + 1);
+});
+
+test('rapid contentsave and pagechange bursts are coalesced without interrupting direction controls', async () => {
+  const timers = createFakeTimers();
+  const recoveryReplies = [];
+  const first = directionalPage('ltr');
+  const second = directionalPage('rtl');
+  const unknown = directionalPage(null);
+  const app = await ui(undefined, {
+    currentPage: unknown.page,
+    pages: [unknown.page, first.page, second.page],
+    holdRecoveryReplies: recoveryReplies,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout
+  });
+  // Complete initial load recovery check.
+  assert.equal(recoveryReplies.length, 1);
+  app.events.message({ source: app.parent, data: recoveryReplies[0] });
+  const target = app.elements.get('target-direction');
+  const button = app.elements.get('switch-direction');
+  const directionStatus = app.elements.get('direction-status');
+  assert.equal(directionStatus.textContent, 'Unknown direction.');
+  target.value = 'rtl';
+  target.listeners.change();
+  assert.equal(target.disabled, false);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, 'Switch to RTL');
+
+  // Rapid contentsave burst debounces to a single background refresh without disabling controls or flashing.
+  const countBeforeSave = app.recoveryRequests.length;
+  app.penpotEvents.contentsave();
+  timers.advance(100);
+  app.penpotEvents.contentsave();
+  timers.advance(100);
+  app.penpotEvents.contentsave();
+  assert.equal(app.recoveryRequests.length, countBeforeSave);
+  timers.advance(250);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.recoveryRequests.length, countBeforeSave + 1);
+  assert.equal(target.disabled, false, 'background refresh must not disable direction select');
+  assert.equal(target.value, 'rtl', 'background refresh must preserve active target choice');
+  assert.equal(button.disabled, false, 'background refresh must not disable switch button');
+  assert.equal(directionStatus.textContent, 'Unknown direction.', 'must not flash Checking direction…');
+
+  // Additional background notifications arriving while a recovery check is in flight coalesce into one follow-up.
+  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'contentsave' } });
+  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'contentsave' } });
+  assert.equal(app.recoveryRequests.length, countBeforeSave + 1);
+  app.events.message({ source: app.parent, data: recoveryReplies[1] });
+  assert.equal(app.recoveryRequests.length, countBeforeSave + 2);
+  app.events.message({ source: app.parent, data: recoveryReplies[2] });
+  assert.equal(target.value, 'rtl');
+  assert.equal(button.disabled, false);
+
+  // Rapid pagechange burst coalesces without flashing or disabling controls while in flight.
+  const countBeforeNav = app.recoveryRequests.length;
+  app.penpot.currentPage = first.page;
+  app.penpot.currentPage = second.page;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.recoveryRequests.length, countBeforeNav + 1);
+  assert.equal(directionStatus.textContent, 'Unknown direction.');
+  assert.equal(button.disabled, false);
+  app.events.message({ source: app.parent, data: recoveryReplies.at(-1) });
+  assert.equal(directionStatus.textContent, 'Direction: RTL');
+  assert.equal(button.textContent, 'Switch to LTR');
+
+  // Further rapid pagechange events during cooldown coalesce into one trailing refresh.
+  timers.advance(20);
+  app.penpot.currentPage = unknown.page;
+  timers.advance(20);
+  app.penpot.currentPage = first.page;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.recoveryRequests.length, countBeforeNav + 1);
+  timers.advance(60);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.recoveryRequests.length, countBeforeNav + 2);
+  app.events.message({ source: app.parent, data: recoveryReplies.at(-1) });
+  assert.equal(directionStatus.textContent, 'Direction: LTR');
+  assert.equal(button.textContent, 'Switch to RTL');
 });

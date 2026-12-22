@@ -84,6 +84,8 @@ let restoreRequestId = 0;
 let pendingRestore = null;
 let recoveryRequestId = 0;
 let pendingRecovery = null;
+let queuedBackgroundRecovery = false;
+let deferredContextRefresh = false;
 let restoreAvailable = false;
 let directionContext = null;
 let restoreDirectionFocus = false;
@@ -169,9 +171,33 @@ function reverseDirection() {
   return "";
 }
 
-function updateControls() {
-  const busy = loading || pendingContext !== null
+function isBusy() {
+  return loading || pendingContext !== null
     || pendingApply !== null || pendingRestore !== null;
+}
+
+function isValidDirectionValue(value) {
+  return value === "ltr" || value === "rtl" || value === "mixed" || value === "unknown";
+}
+
+function isValidPageId(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 200;
+}
+
+function applyDirectionContext(scope, direction, pageId, layoutStateComplete) {
+  if (scope === "page" && directionContext?.pageId !== pageId) {
+    directionSelect.value = "";
+  }
+  directionContext = {
+    direction,
+    pageId,
+    incomplete: !layoutStateComplete
+  };
+  if (reverseDirection()) directionSelect.value = "";
+}
+
+function updateControls() {
+  const busy = isBusy();
   const hasSelection = translations && languageSelect.value && fileId;
   const needsRetry = matchesCurrentChoice(failedApply);
   fileInput.disabled = busy;
@@ -181,7 +207,8 @@ function updateControls() {
   const currentDirection = directionContext?.direction;
   const reverse = reverseDirection();
   const target = reverse || directionSelect.value;
-  directionStatus.textContent = pendingRecovery ? "Checking direction…"
+  const blockingRecovery = Boolean(pendingRecovery && !pendingRecovery.background);
+  directionStatus.textContent = blockingRecovery ? "Checking direction…"
     : directionContext?.incomplete ? "Conversion incomplete. Choose a direction to retry or reverse."
     : currentDirection === "ltr" || currentDirection === "rtl"
       ? `Direction: ${currentDirection.toUpperCase()}`
@@ -189,11 +216,11 @@ function updateControls() {
       : currentDirection === "unknown" ? "Unknown direction."
       : "Direction is unavailable.";
   directionChoice.hidden = !directionContext || Boolean(reverse);
-  directionSelect.disabled = busy || Boolean(pendingRecovery) || directionChoice.hidden;
+  directionSelect.disabled = busy || blockingRecovery || directionChoice.hidden;
   directionButton.hidden = !directionContext;
-  directionButton.disabled = busy || Boolean(pendingRecovery) || directionButton.hidden || !target;
+  directionButton.disabled = busy || blockingRecovery || directionButton.hidden || !target;
   directionButton.textContent = target ? `Switch to ${target.toUpperCase()}` : "Switch direction";
-  if (!busy && !pendingRecovery && restoreDirectionFocus) {
+  if (!busy && !blockingRecovery && restoreDirectionFocus) {
     if (!directionButton.disabled) directionButton.focus();
     else if (!directionSelect.disabled) directionSelect.focus();
     restoreDirectionFocus = false;
@@ -359,13 +386,22 @@ function receiveSavedImport(result) {
     if (action !== "save") setLoading(false);
     if (action === "load" && fileId) {
       requestRecoveryStatus();
+    } else if (action === "forget" && deferredContextRefresh && fileId) {
+      requestRecoveryStatus({ background: true });
     }
   }
 }
 
-function requestRecoveryStatus() {
+function requestRecoveryStatus(options = {}) {
   if (!fileId) return;
-  pendingRecovery = { requestId: ++recoveryRequestId, scope: scopeSelect.value };
+  deferredContextRefresh = false;
+  const background = Boolean(options.background);
+  if (background && pendingRecovery !== null) {
+    queuedBackgroundRecovery = true;
+    return;
+  }
+  queuedBackgroundRecovery = false;
+  pendingRecovery = { requestId: ++recoveryRequestId, scope: scopeSelect.value, background };
   updateControls();
   try {
     parent.postMessage({
@@ -376,6 +412,7 @@ function requestRecoveryStatus() {
     }, "*");
   } catch (error) {
     pendingRecovery = null;
+    queuedBackgroundRecovery = false;
     directionContext = null;
     directionSelect.value = "";
     updateControls();
@@ -389,21 +426,19 @@ function receiveRecoveryStatus(result) {
   if (request.scope === scopeSelect.value && result.ok === true
       && typeof result.restoreAvailable === "boolean"
       && typeof result.layoutStateComplete === "boolean"
-      && ["ltr", "rtl", "mixed", "unknown"].includes(result.direction)
-      && typeof result.pageId === "string"
-      && result.pageId.length > 0 && result.pageId.length <= 200) {
+      && isValidDirectionValue(result.direction)
+      && isValidPageId(result.pageId)) {
     restoreAvailable = result.restoreAvailable;
-    if (request.scope === "page" && directionContext?.pageId !== result.pageId) {
-      directionSelect.value = "";
-    }
-    directionContext = { direction: result.direction, pageId: result.pageId,
-      incomplete: !result.layoutStateComplete };
-    if (reverseDirection()) directionSelect.value = "";
+    applyDirectionContext(request.scope, result.direction, result.pageId, result.layoutStateComplete);
   } else {
     directionContext = null;
     directionSelect.value = "";
   }
   updateControls();
+  if (queuedBackgroundRecovery && !isBusy()) {
+    queuedBackgroundRecovery = false;
+    requestRecoveryStatus({ background: true });
+  }
 }
 
 async function importTranslations() {
@@ -440,7 +475,11 @@ async function importTranslations() {
   } finally {
     setLoading(false);
   }
-  if (imported) applyLanguage(importContext && importContext.pageId);
+  if (imported && languageSelect.value && fileId) {
+    applyLanguage(importContext && importContext.pageId);
+  } else if (deferredContextRefresh && fileId) {
+    requestRecoveryStatus({ background: true });
+  }
 }
 
 function applyLanguage(pageId = null) {
@@ -462,6 +501,8 @@ function switchDirection() {
 
 function sendApply(request) {
   pendingRecovery = null;
+  queuedBackgroundRecovery = false;
+  deferredContextRefresh = false;
   pendingApply = { ...request, requestId: ++applyRequestId, fileId, scope: scopeSelect.value };
   updateControls();
   setStatus(request.direction ? `Switching text and layout to ${request.direction.toUpperCase()}…`
@@ -479,12 +520,14 @@ function sendApply(request) {
 
 function receiveLocalizationResult(result) {
   if (!pendingApply || result.requestId !== pendingApply.requestId) return;
-  const direction = pendingApply.direction;
+  const request = pendingApply;
+  const direction = request.direction;
   if (result.type !== (direction ? "direction-result" : "localization-result")) return;
+  let refreshNeeded = true;
   try {
     if (typeof result.ok !== "boolean") throw new Error("Invalid localization result. Check the design before retrying.");
     if (!result.ok) {
-      if (!direction) failedApply = pendingApply;
+      if (!direction) failedApply = request;
       setStatus(typeof result.error === "string" ? result.error : "Localization failed.", true);
       return;
     }
@@ -510,7 +553,11 @@ function receiveLocalizationResult(result) {
       result.styleUnsupported,
       result.layoutFailed
     ];
-    if ((direction ? result.direction !== direction : result.language !== pendingApply.language)
+    const hasDirectionSnapshot = isValidDirectionValue(result.scopeDirection)
+      && isValidPageId(result.pageId);
+    const hasNullSnapshot = result.scopeDirection === null && result.pageId === null;
+    if ((direction ? result.direction !== direction : result.language !== request.language)
+        || (!hasDirectionSnapshot && !hasNullSnapshot)
         || counts.some(count => !Number.isSafeInteger(count) || count < 0)
         || result.layoutUnsupported + result.layoutSubtreesSkipped !== result.layoutSkipped
         || result.styleMetadataConflicts > result.styleConflicts
@@ -526,6 +573,10 @@ function receiveLocalizationResult(result) {
       throw new Error("Invalid localization result. Check the design before retrying.");
     }
     restoreAvailable = result.restoreAvailable;
+    if (hasDirectionSnapshot && request.scope === scopeSelect.value) {
+      applyDirectionContext(request.scope, result.scopeDirection, result.pageId, result.layoutStateComplete);
+      refreshNeeded = false;
+    }
     const parts = direction ? [
       `${direction.toUpperCase()} requested across ${result.pageCount} page(s).`,
       `${result.styled} text layer(s) and ${result.mirrored} layout shape(s) updated.`
@@ -560,20 +611,23 @@ function receiveLocalizationResult(result) {
       || result.missing.length > 0 || result.styleConflicts > 0
       || result.layoutConflicts > 0 || result.styleFailed > 0 || result.styleUnsupported > 0
       || result.layoutFailed > 0;
-    if (!direction) failedApply = blockingFailure ? pendingApply : null;
+    if (!direction) failedApply = blockingFailure ? request : null;
     setStatus(parts.join("\n"), blockingFailure ? "error" : warning ? "warning" : "normal");
   } catch (error) {
-    if (!direction) failedApply = pendingApply;
+    if (!direction) failedApply = request;
     setStatus(error.message, true);
   } finally {
     pendingApply = null;
-    requestRecoveryStatus();
+    if (refreshNeeded) requestRecoveryStatus();
+    else updateControls();
   }
 }
 
 function restoreLocalization() {
   if (loading || pendingApply || pendingRestore || !fileId || !restoreAvailable) return;
   pendingRecovery = null;
+  queuedBackgroundRecovery = false;
+  deferredContextRefresh = false;
   pendingRestore = { requestId: ++restoreRequestId, scope: scopeSelect.value };
   updateControls();
   setStatus("Restoring eligible text, RTL styles, and mirrored layout…");
@@ -598,6 +652,8 @@ function restoreLocalization() {
 
 function receiveRestoreResult(result) {
   if (!pendingRestore || result.requestId !== pendingRestore.requestId) return;
+  const request = pendingRestore;
+  let refreshNeeded = true;
   try {
     if (typeof result.ok !== "boolean") {
       throw new Error("Invalid restore result. Check the design before retrying.");
@@ -613,7 +669,11 @@ function receiveRestoreResult(result) {
       result.layoutConflicts, result.layoutUnsupported, result.layoutSubtreesSkipped,
       result.styleMetadataConflicts, result.layoutMetadataConflicts,
       result.metadataConflicts, result.styleFailed, result.layoutFailed];
-    if (counts.some(count => !Number.isSafeInteger(count) || count < 0)
+    const hasDirectionSnapshot = isValidDirectionValue(result.scopeDirection)
+      && isValidPageId(result.pageId);
+    const hasNullSnapshot = result.scopeDirection === null && result.pageId === null;
+    if ((!hasDirectionSnapshot && !hasNullSnapshot)
+        || counts.some(count => !Number.isSafeInteger(count) || count < 0)
         || result.layoutUnsupported + result.layoutSubtreesSkipped !== result.layoutSkipped
         || result.styleMetadataConflicts > result.styleConflicts
         || result.layoutMetadataConflicts > result.layoutConflicts
@@ -626,6 +686,10 @@ function receiveRestoreResult(result) {
       throw new Error("Invalid restore result. Check the design before retrying.");
     }
     restoreAvailable = result.restoreAvailable;
+    if (hasDirectionSnapshot && request.scope === scopeSelect.value) {
+      applyDirectionContext(request.scope, result.scopeDirection, result.pageId, result.layoutStateComplete);
+      refreshNeeded = false;
+    }
     const parts = [
       `Restored ${result.restored} text layer(s) across ${result.pageCount} page(s).`,
       `${result.targeted} session recovery target(s) found.`
@@ -662,7 +726,8 @@ function receiveRestoreResult(result) {
     setStatus(error.message, true);
   } finally {
     pendingRestore = null;
-    requestRecoveryStatus();
+    if (refreshNeeded) requestRecoveryStatus();
+    else updateControls();
   }
 }
 
@@ -728,7 +793,12 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (result?.type === "design-context-changed") {
-    requestRecoveryStatus();
+    if (pendingApply !== null || pendingRestore !== null) return;
+    if (loading || pendingContext !== null) {
+      deferredContextRefresh = true;
+      return;
+    }
+    requestRecoveryStatus({ background: true });
   } else if (result?.type === "localization-result" || result?.type === "direction-result") {
     receiveLocalizationResult(result);
   }
