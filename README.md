@@ -32,7 +32,7 @@ Text recovery lasts for the current plugin session and clears when the plugin cl
 
 ### RTL text and layout
 
-On pages without a chosen direction, RTL language detection is case-insensitive and does not affect case-sensitive translation selection. Built-in RTL base codes are `ar`, `ckb`, `dv`, `fa`, `he`, `ps`, `sd`, `ug`, `ur`, and `yi`; script subtags `Arab`, `Hebr`, `Thaa`, `Nkoo`, `Adlm`, `Rohg`, `Syrc`, and `Mand` also select RTL behavior. Matching text uses `rtl` direction, swaps left/right alignment, and preserves centered or justified alignment. Applying an LTR language restores the recorded direction/alignment instead of forcing a generic style.
+On pages without a chosen direction, RTL language detection is case-insensitive and does not affect case-sensitive translation selection. When a BCP-47 script subtag is present, `Arab`, `Hebr`, `Thaa`, `Nkoo`, `Adlm`, `Rohg`, `Syrc`, and `Mand` select RTL behavior while other scripts (such as `ar-Latn` or `ug-Cyrl`) select LTR; otherwise, built-in RTL base codes `ar`, `ckb`, `dv`, `fa`, `he`, `ps`, `sd`, `ug`, `ur`, and `yi` select RTL. Matching text uses `rtl` direction, swaps left/right alignment, and preserves centered or justified alignment. Applying an LTR language restores the recorded direction/alignment instead of forcing a generic style.
 
 **Switch to RTL** and **Switch to LTR** set direction and adjust alignment for eligible text layers (including untagged layers) and mirror supported layout without changing text content or the selected language. Each page remembers its chosen direction, and subsequent translation applies preserve text direction and layout on those pages.
 

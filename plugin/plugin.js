@@ -305,8 +305,16 @@ function oppositeDirection(direction) {
 
 function isRtlLanguage(language) {
   const subtags = language.toLowerCase().split("-");
-  return RTL_BASE_LANGUAGES.has(subtags[0])
-    || subtags.slice(1).some(subtag => RTL_SCRIPT_SUBTAGS.has(subtag));
+  let index = 1;
+  if (subtags[0].length <= 3) {
+    // Up to three optional 3-letter BCP-47 extlang subtags may precede a script subtag.
+    while (index < subtags.length && index <= 3 && /^[a-z]{3}$/.test(subtags[index])) {
+      index += 1;
+    }
+  }
+  const script = index < subtags.length && /^[a-z]{4}$/.test(subtags[index]) ? subtags[index] : null;
+  if (script) return RTL_SCRIPT_SUBTAGS.has(script);
+  return RTL_BASE_LANGUAGES.has(subtags[0]);
 }
 
 function readRtlMetadata(shape) {
@@ -681,7 +689,11 @@ function writePageDirection(page, direction) {
 }
 
 function inferDirection(values) {
-  const directions = new Set(values);
+  const directions = new Set();
+  for (const value of values) {
+    if (value === null || value === undefined || value === "unknown") continue;
+    directions.add(value);
+  }
   if (directions.has("mixed") || directions.has("ltr") && directions.has("rtl")) return "mixed";
   if (directions.size === 1) {
     const [direction] = directions;

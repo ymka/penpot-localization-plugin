@@ -1875,3 +1875,94 @@ test('importing after a failed startup load rejects cleanly without half-loaded 
     /Cannot import translations:.*reopen the plugin/i);
   assert.equal(noFileId.elements.get('status').classList.contains('error'), true);
 });
+
+test('UI direction controls infer explicit direction despite unset layers, empty pages, and text-free mirrored boards', async () => {
+  // LTR page with an extra unset-direction text layer shows Direction: LTR and Switch to RTL.
+  const { page: ltrWithUnset } = directionalPage('ltr');
+  const unsetData = new Map();
+  const unsetLayer = { id: 'unset', name: 'UntaggedUnset', characters: 'Note',
+    direction: null, align: 'left',
+    getPluginData: key => unsetData.get(key) || '',
+    setPluginData: (key, value) => unsetData.set(key, value) };
+  const baseFind = ltrWithUnset.findShapes.bind(ltrWithUnset);
+  ltrWithUnset.findShapes = criteria => criteria?.type === 'board'
+    ? baseFind(criteria) : [...baseFind(criteria), unsetLayer];
+  const emptyCoverPage = { findShapes: () => [] };
+
+  const app = await ui(undefined, { currentPage: ltrWithUnset,
+    pages: [ltrWithUnset, emptyCoverPage] });
+  assert.equal(app.elements.get('direction-status').textContent, 'Direction: LTR');
+  assert.equal(app.elements.get('direction-choice').hidden, true);
+  assert.equal(app.elements.get('switch-direction').textContent, 'Switch to RTL');
+
+  // File scope with an LTR page and an empty cover page also infers Direction: LTR.
+  const scope = app.elements.get('scope');
+  scope.value = 'file';
+  scope.listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.elements.get('direction-status').textContent, 'Direction: LTR');
+  assert.equal(app.elements.get('direction-choice').hidden, true);
+  assert.equal(app.elements.get('switch-direction').textContent, 'Switch to RTL');
+
+  // Text-free board with mirrored RTL layout metadata infers Direction: RTL and Switch to LTR.
+  const boardRoot = { id: 'board-root' };
+  const shapeData = new Map();
+  const board = { id: 'mirrored-board', x: 0, width: 200, parent: boardRoot,
+    getPluginData: () => '', setPluginData: () => {} };
+  const rect = { id: 'mirrored-rect', x: 150, width: 30, constraintsHorizontal: 'right',
+    parent: board,
+    getPluginData: key => shapeData.get(key) || '',
+    setPluginData: (key, value) => shapeData.set(key, value) };
+  rect.setPluginData('localization.rtl.v1', JSON.stringify({
+    version: 1,
+    layout: {
+      active: 'rtl',
+      baselineDirection: 'ltr',
+      parentId: board.id,
+      baseline: { parentOffsetX: 20, constraintsHorizontal: 'left' },
+      rtlTarget: { parentOffsetX: 150, constraintsHorizontal: 'right' },
+      lastWritten: { parentOffsetX: 150, constraintsHorizontal: 'right' }
+    }
+  }));
+  board.children = [rect];
+  const mirroredOnlyPage = { root: boardRoot, findShapes(criteria) {
+    if (!criteria) return [board, rect];
+    return criteria.type === 'board' ? [board] : [];
+  }, getShapeById(id) { return [board, rect].find(shape => shape.id === id) || null; } };
+
+  const mirroredApp = await ui(undefined, { currentPage: mirroredOnlyPage });
+  assert.equal(mirroredApp.elements.get('direction-status').textContent, 'Direction: RTL');
+  assert.equal(mirroredApp.elements.get('direction-choice').hidden, true);
+  assert.equal(mirroredApp.elements.get('switch-direction').textContent, 'Switch to LTR');
+});
+
+test('UI language switching honors BCP-47 script subtag precedence and ignores private-use tags', async () => {
+  const pluginData = new Map();
+  const layer = { id: 'bcp47-layer', name: 'i18n.title', characters: 'Original',
+    direction: 'ltr', align: 'left',
+    getPluginData: key => pluginData.get(key) || '',
+    setPluginData: (key, value) => pluginData.set(key, value) };
+  const app = await ui({
+    'ar-Latn': { title: 'Marhaba' },
+    'en-Arab': { title: 'هيلو' },
+    'en-x-arab': { title: 'Hello' }
+  }, { currentPage: { findShapes: () => [layer] } });
+  const select = app.elements.get('language');
+
+  select.value = 'ar-Latn';
+  select.listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([layer.characters, layer.direction, layer.align], ['Marhaba', 'ltr', 'left']);
+  assert.doesNotMatch(app.elements.get('status').textContent, /RTL direction or alignment updated/);
+
+  select.value = 'en-Arab';
+  select.listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([layer.characters, layer.direction, layer.align], ['هيلو', 'rtl', 'right']);
+  assert.match(app.elements.get('status').textContent, /RTL direction or alignment updated/);
+
+  select.value = 'en-x-arab';
+  select.listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([layer.characters, layer.direction, layer.align], ['Hello', 'ltr', 'left']);
+});
