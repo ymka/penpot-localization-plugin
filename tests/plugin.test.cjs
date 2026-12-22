@@ -61,6 +61,7 @@ function runtime(pages = [page()], overrides = {}) {
   const {
     setTimeout: customSetTimeout = setTimeout,
     clearTimeout: customClearTimeout = clearTimeout,
+    TextEncoder: customTextEncoder = TextEncoder,
     ...penpotOverrides
   } = overrides;
   const penpot = {
@@ -75,7 +76,7 @@ function runtime(pages = [page()], overrides = {}) {
       sendMessage: msg => messages.push(JSON.parse(JSON.stringify(msg))) },
     ...penpotOverrides
   };
-  vm.runInNewContext(code, { penpot, TextEncoder, setTimeout: customSetTimeout,
+  vm.runInNewContext(code, { penpot, TextEncoder: customTextEncoder, setTimeout: customSetTimeout,
     clearTimeout: customClearTimeout, console: { error: (...args) => errors.push(args) } });
   function request(message) {
     const index = messages.length;
@@ -2357,4 +2358,44 @@ test('shipped plugin/plugin.js runs in strict mode without leaking top-level glo
   assert.equal(result.failed, 1);
   assert.equal(frozenLayer.characters, 'Original');
   assert.deepEqual(app.errors, [['Cannot update a text layer.']]);
+});
+
+test('adapter reuses a single TextEncoder across saved-import and apply validations', () => {
+  let encoderCreations = 0;
+  let encodeCalls = 0;
+  class CountingTextEncoder {
+    constructor() {
+      encoderCreations++;
+      this._encoder = new TextEncoder();
+    }
+    encode(input) {
+      encodeCalls++;
+      return this._encoder.encode(input);
+    }
+  }
+  const storage = new Map();
+  const app = runtime([page(text('i18n.login.title', 'Hello'))], {
+    TextEncoder: CountingTextEncoder,
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key)
+    }
+  });
+  assert.equal(encoderCreations, 1);
+
+  const record = { version: 1, name: 'strings.json', text: '{"ES":{"login.title":"Hola"}}', language: 'ES' };
+  app.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record });
+  assert.equal(app.messages.at(-1).ok, true);
+
+  app.send({ type: 'saved-import-request', requestId: 2, action: 'load', fileId: 'file-a' });
+  assert.equal(app.messages.at(-1).ok, true);
+  assert.deepEqual(app.messages.at(-1).record, record);
+
+  const applyResult = app.apply({ requestId: 3 });
+  assert.equal(applyResult.ok, true);
+  assert.equal(applyResult.changed, 1);
+
+  assert.equal(encoderCreations, 1, 'adapter should construct TextEncoder only once');
+  assert.ok(encodeCalls >= 5, `expected reused TextEncoder across validations, saw ${encodeCalls} encode calls`);
 });

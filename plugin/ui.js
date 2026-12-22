@@ -17,15 +17,19 @@
   const directionButton = document.getElementById("switch-direction");
   const MAX_BYTES = 1024 * 1024;
   const MAX_ERROR_TOKEN_LENGTH = 40;
+  const textEncoder = new TextEncoder();
+  const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const languageNames = {
     AF: "Afrikaans",
     AR: "Arabic",
     BG: "Bulgarian",
     BN: "Bengali",
     CA: "Catalan",
+    CKB: "Central Kurdish",
     CS: "Czech",
     DA: "Danish",
     DE: "German",
+    DV: "Divehi",
     EL: "Greek",
     EN: "English",
     ES: "Spanish",
@@ -57,9 +61,11 @@
     NO: "Norwegian",
     PA: "Punjabi",
     PL: "Polish",
+    PS: "Pashto",
     PT: "Portuguese",
     RO: "Romanian",
     RU: "Russian",
+    SD: "Sindhi",
     SK: "Slovak",
     SL: "Slovenian",
     SR: "Serbian",
@@ -69,9 +75,11 @@
     TE: "Telugu",
     TH: "Thai",
     TR: "Turkish",
+    UG: "Uyghur",
     UK: "Ukrainian",
     UR: "Urdu",
     VI: "Vietnamese",
+    YI: "Yiddish",
     ZH: "Chinese"
   };
   let loading = false;
@@ -140,6 +148,12 @@
     return chars.length > MAX_ERROR_TOKEN_LENGTH
       ? `${chars.slice(0, MAX_ERROR_TOKEN_LENGTH).join("")}…`
       : token;
+  }
+
+  function ensureSentencePunctuation(message) {
+    const trimmed = String(message || "").trim();
+    if (!trimmed) return "";
+    return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
   }
 
   function validateDictionary(data) {
@@ -276,7 +290,7 @@
 
   function parseDictionary(text) {
     if (typeof text !== "string") throw new Error("Invalid saved file.");
-    if (text.length > MAX_BYTES || new TextEncoder().encode(text).length > MAX_BYTES) {
+    if (text.length > MAX_BYTES || textEncoder.encode(text).length > MAX_BYTES) {
       throw new Error("Translation JSON exceeds the 1 MiB limit.");
     }
     return validateDictionary(JSON.parse(text.replace(/^\uFEFF/, "")));
@@ -288,17 +302,17 @@
     return option;
   }
 
-  function useDictionary(text, name, language = "") {
+  function useDictionary(text, name, language = "", parsedData = null) {
     if (typeof name !== "string" || !name.length || name.length > 1024) {
       throw new Error("Invalid saved filename.");
     }
-    const data = parseDictionary(text);
+    const data = parsedData ?? parseDictionary(text);
     const options = [createLanguagePlaceholder()];
-    for (const language of Object.keys(data)) {
-      const baseLanguage = language.split("-")[0].toUpperCase();
+    for (const code of Object.keys(data)) {
+      const baseLanguage = code.split("-")[0].toUpperCase();
       const label = Object.prototype.hasOwnProperty.call(languageNames, baseLanguage)
-        ? `${languageNames[baseLanguage]} (${language})` : language;
-      options.push(new Option(label, language));
+        ? `${languageNames[baseLanguage]} (${code})` : code;
+      options.push(new Option(label, code));
     }
     languageSelect.replaceChildren(...options);
     languageSelect.value = Object.prototype.hasOwnProperty.call(data, language) ? language : "";
@@ -310,7 +324,8 @@
   }
 
   function showStorageError(action, message) {
-    rememberStatus.textContent = `${message} ${action === "save"
+    const detail = ensureSentencePunctuation(message) || "Saved file storage error.";
+    rememberStatus.textContent = `${detail} ${action === "save"
       ? "Current translations remain usable; an older saved copy may remain."
       : action === "forget" ? "The saved copy was not cleared."
       : fileId ? "You can import a JSON file to continue."
@@ -390,7 +405,7 @@
           if (record.language && !Object.prototype.hasOwnProperty.call(data, record.language)) {
             throw new Error("Saved language is missing. Reimport the JSON file.");
           }
-          useDictionary(record.text, record.name, record.language);
+          useDictionary(record.text, record.name, record.language, data);
           source.textContent = `Source: ${record.name} (saved copy)`;
           setStatus("Saved translations loaded without applying. Review the scope, then change language or use the apply button.");
         }
@@ -470,7 +485,7 @@
 
   async function importTranslations() {
     const file = fileInput.files[0];
-    if (!file || loading || pendingApply || pendingRestore) return;
+    if (!file || isBusy()) return;
     if (!fileId) {
       fileInput.value = "";
       setStatus("Cannot import translations: Open the intended design file and reopen the plugin.", true);
@@ -493,7 +508,7 @@
       let text;
       try {
         // Preserve the initial BOM in the saved copy; parsing handles it.
-        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        text = utf8Decoder.decode(bytes);
       } catch (error) {
         throw new Error("Translation JSON must use valid UTF-8.");
       }
@@ -503,7 +518,8 @@
     } catch (error) {
       // Allow retrying the same file after a failed import.
       fileInput.value = "";
-      setStatus(`Cannot import translations: ${error.message}. ${translations ? "Previous translations are still available." : "Choose another JSON file to continue."}`, true);
+      const detail = ensureSentencePunctuation(error && error.message) || "Invalid translation file.";
+      setStatus(`Cannot import translations: ${detail} ${translations ? "Previous translations are still available." : "Choose another JSON file to continue."}`, true);
     } finally {
       setLoading(false);
     }
@@ -515,14 +531,13 @@
   }
 
   function applyLanguage(pageId = null) {
-    if (loading || pendingApply || pendingRestore
-        || !translations || !languageSelect.value || !fileId) return;
+    if (isBusy() || !translations || !languageSelect.value || !fileId) return;
     sendApply({ type: "apply-language", language: languageSelect.value,
       translations, ...(pageId ? { pageId } : {}) });
   }
 
   function switchDirection() {
-    if (directionButton.disabled || !directionContext) return;
+    if (isBusy() || directionButton.disabled || !directionContext) return;
     const direction = reverseDirection() || directionSelect.value;
     if (direction !== "ltr" && direction !== "rtl") return;
     restoreDirectionFocus = document.activeElement === directionButton;
@@ -656,7 +671,7 @@
   }
 
   function restoreLocalization() {
-    if (loading || pendingApply || pendingRestore || !fileId || !restoreAvailable) return;
+    if (isBusy() || !fileId || !restoreAvailable) return;
     pendingRecovery = null;
     queuedBackgroundRecovery = false;
     deferredContextRefresh = false;
@@ -764,7 +779,7 @@
   }
 
   languageSelect.addEventListener("change", () => {
-    if (loading || pendingApply || pendingRestore || !activeImport) return;
+    if (isBusy() || !activeImport) return;
     activeImport = { ...activeImport, language: languageSelect.value };
     updateControls();
     requestStorage("save");
@@ -784,12 +799,12 @@
   directionSelect.addEventListener("change", updateControls);
   directionButton.addEventListener("click", switchDirection);
   forgetButton.addEventListener("click", () => {
-    if (loading || pendingApply || pendingRestore || !fileId) return;
+    if (isBusy() || !fileId) return;
     setLoading(true);
     requestStorage("forget");
   });
   scopeSelect.addEventListener("change", () => {
-    if (loading || pendingApply || pendingRestore) return;
+    if (isBusy()) return;
     directionContext = null;
     directionSelect.value = "";
     requestRecoveryStatus();
@@ -798,7 +813,7 @@
     else setStatus("Scope changed. Apply the selected language to this scope.");
   });
   chooseFileButton.addEventListener("click", () => {
-    if (loading || pendingApply || pendingRestore) return;
+    if (isBusy()) return;
     // The active filename is shown separately, so allow reselecting the same file.
     fileInput.value = "";
     fileInput.click();
