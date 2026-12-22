@@ -1829,3 +1829,49 @@ test('rapid contentsave and pagechange bursts are coalesced without interrupting
   assert.equal(directionStatus.textContent, 'Direction: LTR');
   assert.equal(button.textContent, 'Switch to RTL');
 });
+
+test('importing after a failed startup load rejects cleanly without half-loaded state', async () => {
+  // Case 1: Startup saved-import-request transport failure leaves fileId null.
+  const transportFailed = await ui(undefined, { failStorageSend: 'load' });
+  let reads = 0;
+  await importFile(transportFailed, '{"EN":{"title":"Hello"}}', {
+    arrayBuffer() { reads++; return new TextEncoder().encode('{"EN":{"title":"Hello"}}').buffer; }
+  });
+  assert.equal(reads, 0, 'file is not read when startup file identity is missing');
+  assert.equal(transportFailed.contextRequests.length, 0);
+  assert.equal(transportFailed.storageRequests.length, 0);
+  assert.equal(transportFailed.messages.length, 0);
+  assert.equal(transportFailed.elements.get('language').disabled, true);
+  assert.equal(transportFailed.elements.get('source').textContent, 'Source: no file selected');
+  assert.equal(transportFailed.elements.get('translation-file').value, '');
+  assert.equal(transportFailed.elements.get('apply').disabled, true);
+  assert.equal(transportFailed.elements.get('restore').disabled, true);
+  assert.equal(transportFailed.elements.get('forget').disabled, true);
+  assert.equal(transportFailed.elements.get('choose-file').disabled, false);
+  assert.match(transportFailed.elements.get('status').textContent,
+    /Cannot import translations:.*reopen the plugin/i);
+  assert.equal(transportFailed.elements.get('status').classList.contains('error'), true);
+
+  // Case 2: Startup load received a reply without a valid fileId (e.g. malformed or no open file).
+  const replies = [];
+  const noFileId = await ui(undefined, { holdReplies: replies });
+  noFileId.events.message({
+    source: noFileId.parent,
+    data: { type: 'saved-import-result', requestId: replies[0].requestId, action: 'load', ok: false,
+      error: 'Open the intended design file and reopen the plugin.' }
+  });
+  let secondReads = 0;
+  await importFile(noFileId, '{"EN":{"title":"Hello"}}', {
+    arrayBuffer() { secondReads++; return new TextEncoder().encode('{"EN":{"title":"Hello"}}').buffer; }
+  });
+  assert.equal(secondReads, 0);
+  assert.equal(noFileId.contextRequests.length, 0);
+  assert.equal(noFileId.storageRequests.length, 1, 'only the initial load request was sent');
+  assert.equal(noFileId.elements.get('language').disabled, true);
+  assert.equal(noFileId.elements.get('source').textContent, 'Source: no file selected');
+  assert.equal(noFileId.elements.get('apply').disabled, true);
+  assert.equal(noFileId.elements.get('forget').disabled, true);
+  assert.match(noFileId.elements.get('status').textContent,
+    /Cannot import translations:.*reopen the plugin/i);
+  assert.equal(noFileId.elements.get('status').classList.contains('error'), true);
+});

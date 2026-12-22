@@ -1905,3 +1905,163 @@ test('contentsave is debounced and rapid pagechange bursts are coalesced', async
   timers.advance(500);
   assert.equal(contextEvents().length, 3);
 });
+
+test('non-array currentFile.pages during executeAcrossPages records page failures without hiding earlier writes', async () => {
+  let firstCharacters = 'Original';
+  let dropPagesOnWrite = false;
+  let app;
+  const firstLayer = {
+    id: fixtureId('shape'),
+    name: 'i18n.login.title',
+    get characters() { return firstCharacters; },
+    set characters(value) {
+      firstCharacters = value;
+      if (dropPagesOnWrite) app.penpot.currentFile.pages = null;
+    }
+  };
+  const secondLayer = text('i18n.login.title', 'Original');
+  const pages = [page(firstLayer), page(secondLayer)];
+  app = runtime(pages);
+
+  // Mid-run non-array pages during file-scoped Apply preserves page 1's write and reports page 2's failure.
+  dropPagesOnWrite = true;
+  const applied = await app.apply({ requestId: 1, scope: 'file' });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.changed, 1);
+  assert.equal(applied.failedPages, 1);
+  assert.equal(applied.scopeDirection, null);
+  assert.equal(applied.pageId, null);
+  assert.equal(firstCharacters, 'Hola');
+  assert.equal(secondLayer.characters, 'Original');
+
+  // Re-apply cleanly across both pages, then drop pages mid-run during file-scoped Restore.
+  dropPagesOnWrite = false;
+  app.penpot.currentFile.pages = pages;
+  const appliedAll = await app.apply({ requestId: 2, scope: 'file' });
+  assert.equal(appliedAll.ok, true);
+  assert.equal(appliedAll.changed, 1);
+  assert.equal(secondLayer.characters, 'Hola');
+
+  dropPagesOnWrite = true;
+  const restored = await app.restore({ requestId: 3, scope: 'file' });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.restored, 1);
+  assert.equal(restored.failedPages, 1);
+  assert.equal(restored.restoreAvailable, true);
+  assert.equal(restored.scopeDirection, null);
+  assert.equal(restored.pageId, null);
+  assert.equal(firstCharacters, 'Original');
+  assert.equal(secondLayer.characters, 'Hola');
+});
+
+test('corrupt page direction metadata does not skip valid shape RTL restoration on that page', () => {
+  const root = { id: fixtureId('root'), x: 0 };
+  const child = withPluginData({ id: fixtureId('child'), x: 20, width: 30,
+    constraintsHorizontal: 'left', children: [] });
+  const board = withPluginData({ id: fixtureId('board'), x: 0, width: 200, parent: root,
+    children: [child] });
+  child.parent = board;
+  const label = rtlText();
+  const shapes = [board, child, label];
+  const current = { root,
+    findShapes(criteria) {
+      if (!criteria) return shapes;
+      if (criteria.type === 'board') return [board];
+      return [label];
+    },
+    getShapeById(id) { return shapes.find(shape => shape.id === id) || null; } };
+  const app = runtime([current]);
+
+  const switched = app.switchDirection('rtl');
+  assert.equal(switched.ok, true);
+  assert.equal(switched.styled, 1);
+  assert.equal(switched.mirrored, 1);
+  assert.deepEqual([label.direction, label.align], ['rtl', 'right']);
+  assert.deepEqual([child.x, child.constraintsHorizontal], [150, 'right']);
+
+  // Corrupt the page direction value; Restore must still restore valid shapes while reporting the page failure.
+  current.setPluginData('localization.page-direction.v1', 'sideways');
+  const restored = app.restore({ requestId: 2 });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.failedPages, 1);
+  assert.equal(restored.stylesRestored, 1);
+  assert.equal(restored.layoutsRestored, 1);
+  assert.equal(restored.layoutStateComplete, false);
+  assert.equal(restored.restoreAvailable, true);
+  assert.deepEqual([label.direction, label.align], ['ltr', 'left']);
+  assert.deepEqual([child.x, child.constraintsHorizontal], [20, 'left']);
+  assert.equal(current.getPluginData('localization.page-direction.v1'), 'sideways');
+});
+
+test('silent no-op text setter does not create a recoveryJournal entry or enable Restore', () => {
+  const noopLayer = {
+    id: fixtureId('noop'),
+    name: 'i18n.login.title',
+    get characters() { return 'Original'; },
+    set characters(_value) {}
+  };
+  const noopApp = runtime([page(noopLayer)]);
+  const applied = noopApp.apply();
+  assert.equal(applied.ok, true);
+  assert.equal(applied.changed, 0);
+  assert.equal(applied.failed, 1);
+  assert.equal(applied.restoreAvailable, false);
+
+  const historyCountAfterApply = noopApp.history.length;
+  const restored = noopApp.restore({ requestId: 2 });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.targeted, 0);
+  assert.equal(restored.restored, 0);
+  assert.equal(restored.restoreAvailable, false);
+  assert.equal(noopApp.history.length, historyCountAfterApply);
+
+  // Readback failure after setter still records recovery conservatively.
+  let throwReadback = false;
+  let value = 'Original';
+  const unreadableAfterWrite = {
+    id: fixtureId('unreadable'),
+    name: 'i18n.login.title',
+    get characters() {
+      if (throwReadback) throw new Error('readback failed');
+      return value;
+    },
+    set characters(next) {
+      value = next;
+      if (next === 'Hola') throwReadback = true;
+    }
+  };
+  const readbackApp = runtime([page(unreadableAfterWrite)]);
+  const failedReadback = readbackApp.apply();
+  assert.equal(failedReadback.changed, 0);
+  assert.equal(failedReadback.failed, 1);
+  assert.equal(failedReadback.restoreAvailable, true);
+  throwReadback = false;
+  const recovered = readbackApp.restore({ requestId: 2 });
+  assert.equal(recovered.restored, 1);
+  assert.equal(value, 'Original');
+  assert.equal(recovered.restoreAvailable, false);
+
+  // A later silent no-op preserves an existing recoveryJournal entry intact.
+  let locked = false;
+  let mutableText = 'Original';
+  const lockingLayer = {
+    id: fixtureId('locking'),
+    name: 'i18n.login.title',
+    get characters() { return mutableText; },
+    set characters(next) { if (!locked) mutableText = next; }
+  };
+  const lockingApp = runtime([page(lockingLayer)]);
+  assert.equal(lockingApp.apply().changed, 1);
+  assert.equal(mutableText, 'Hola');
+  locked = true;
+  const noopSecond = lockingApp.apply({ requestId: 2, language: 'FR',
+    translations: { FR: { 'login.title': 'Bonjour' } } });
+  assert.equal(noopSecond.changed, 0);
+  assert.equal(noopSecond.failed, 1);
+  assert.equal(noopSecond.restoreAvailable, true);
+  locked = false;
+  const restoredLocking = lockingApp.restore({ requestId: 3 });
+  assert.equal(restoredLocking.restored, 1);
+  assert.equal(mutableText, 'Original');
+  assert.equal(restoredLocking.restoreAvailable, false);
+});
