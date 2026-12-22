@@ -289,9 +289,15 @@ const LAYOUT_FAILURE_REASONS = [
   "alignment", "constraints", "flexDirection", "margins",
   "metadata", "padding", "position", "target"
 ];
+const CONTENT_SAVE_DEBOUNCE_MS = 250;
+const NAVIGATION_COALESCE_MS = 100;
 const rtlMetadata = createRtlMetadata(isValidId);
 const recoveryJournal = new Map();
 let mutationPending = false;
+let navigationRefreshQueued = false;
+let navigationTrailingPending = false;
+let navigationCooldownTimer = null;
+let contentSaveTimer = null;
 
 function oppositeDirection(direction) {
   return direction === "rtl" ? "ltr" : "rtl";
@@ -441,6 +447,12 @@ function contextStillMatches(context) {
   if (!Array.isArray(currentFile.pages)) return false;
   const currentPageIds = new Set(currentFile.pages.map(page => page && page.id));
   return context.pages.every(page => currentPageIds.has(page.id));
+}
+
+function activeContextStillMatches(context) {
+  return isActivePage(context.fileId, context.currentPageId)
+    && contextStillMatches(context)
+    && (context.scope !== "file" || penpot.currentFile.pages.length === context.pages.length);
 }
 
 function getFileJournal(fileId, create = false) {
@@ -1322,12 +1334,15 @@ async function handleApply(message) {
     const plan = planApply(context, strings, message.language, switching ? message.direction : null);
     let execution = executeApply(context, plan);
     if (execution.then) execution = await execution;
-    const state = inspectActiveRtlMetadata(context);
+    const contextMatches = activeContextStillMatches(context);
+    const state = inspectActiveRtlMetadata(context, contextMatches);
     penpot.ui.sendMessage({
       type: replyType,
       requestId: message.requestId,
       ok: true,
       ...(switching ? { direction: message.direction } : { language: message.language }),
+      scopeDirection: contextMatches ? state.direction : null,
+      pageId: contextMatches ? context.currentPageId : null,
       rtl: plan.rtl,
       layoutMirrored: state.layoutMirrored,
       layoutStateComplete: state.complete,
@@ -1548,11 +1563,14 @@ async function handleRestore(message) {
     const plan = planRestore(context);
     let execution = executeRestore(context, plan);
     if (execution.then) execution = await execution;
-    const state = inspectActiveRtlMetadata(context);
+    const contextMatches = activeContextStillMatches(context);
+    const state = inspectActiveRtlMetadata(context, contextMatches);
     penpot.ui.sendMessage({
       type: replyType,
       requestId: message.requestId,
       ok: true,
+      scopeDirection: contextMatches ? state.direction : null,
+      pageId: contextMatches ? context.currentPageId : null,
       pageCount: plan.pageCount,
       failedPages: plan.failedPages,
       targeted: plan.targeted,
@@ -1605,16 +1623,77 @@ penpot.ui.onMessage((message) => {
       return;
     }
     mutationPending = true;
+    clearScheduledContextRefresh();
     return restore ? handleRestore(message) : handleApply(message);
   } else if (message.type === "recovery-status-request") {
     handleRecoveryStatus(message);
   }
 });
 
+function clearScheduledContextRefresh() {
+  navigationRefreshQueued = false;
+  navigationTrailingPending = false;
+  if (navigationCooldownTimer !== null) {
+    clearTimeout(navigationCooldownTimer);
+    navigationCooldownTimer = null;
+  }
+  if (contentSaveTimer !== null) {
+    clearTimeout(contentSaveTimer);
+    contentSaveTimer = null;
+  }
+}
+
+function emitContextChanged(reason) {
+  if (mutationPending) return;
+  penpot.ui.sendMessage({ type: "design-context-changed", reason });
+}
+
+function startNavigationCooldown() {
+  navigationCooldownTimer = setTimeout(() => {
+    navigationCooldownTimer = null;
+    if (navigationTrailingPending && !mutationPending) {
+      navigationTrailingPending = false;
+      emitContextChanged("navigation");
+      startNavigationCooldown();
+    } else {
+      navigationTrailingPending = false;
+    }
+  }, NAVIGATION_COALESCE_MS);
+}
+
+function scheduleContextRefresh(reason) {
+  if (mutationPending) return;
+  if (reason === "contentsave") {
+    if (navigationRefreshQueued || navigationTrailingPending) return;
+    if (contentSaveTimer !== null) clearTimeout(contentSaveTimer);
+    contentSaveTimer = setTimeout(() => {
+      contentSaveTimer = null;
+      emitContextChanged("contentsave");
+    }, CONTENT_SAVE_DEBOUNCE_MS);
+    return;
+  }
+  if (contentSaveTimer !== null) {
+    clearTimeout(contentSaveTimer);
+    contentSaveTimer = null;
+  }
+  if (navigationCooldownTimer !== null) {
+    navigationTrailingPending = true;
+    return;
+  }
+  if (navigationRefreshQueued) return;
+  navigationRefreshQueued = true;
+  Promise.resolve().then(() => {
+    if (!navigationRefreshQueued) return;
+    navigationRefreshQueued = false;
+    if (mutationPending) return;
+    emitContextChanged("navigation");
+    startNavigationCooldown();
+  });
+}
+
 // The UI refreshes scope status without sending host proxies across the bridge.
 if (typeof penpot.on === "function") {
-  const refreshContext = () => penpot.ui.sendMessage({ type: "design-context-changed" });
-  penpot.on("pagechange", refreshContext);
-  penpot.on("filechange", refreshContext);
-  penpot.on("contentsave", refreshContext);
+  penpot.on("pagechange", () => scheduleContextRefresh("navigation"));
+  penpot.on("filechange", () => scheduleContextRefresh("navigation"));
+  penpot.on("contentsave", () => scheduleContextRefresh("contentsave"));
 }

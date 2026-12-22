@@ -57,8 +57,15 @@ function runtime(pages = [page()], overrides = {}) {
   const opened = [];
   const errors = [];
   const history = [];
+  const penpotEvents = {};
+  const {
+    setTimeout: customSetTimeout = setTimeout,
+    clearTimeout: customClearTimeout = clearTimeout,
+    ...penpotOverrides
+  } = overrides;
   const penpot = {
     currentPage: pages[0], currentFile: { id: 'file-a', pages },
+    on(type, callback) { penpotEvents[type] = callback; },
     async openPage(id) { this.currentPage = this.currentFile.pages.find(page => page.id === id); },
     history: {
       undoBlockBegin() { const id = Symbol('history'); history.push(['begin', id]); return id; },
@@ -66,17 +73,17 @@ function runtime(pages = [page()], overrides = {}) {
     },
     ui: { open: (...args) => opened.push(args), onMessage: fn => { receive = fn; },
       sendMessage: msg => messages.push(JSON.parse(JSON.stringify(msg))) },
-    ...overrides
+    ...penpotOverrides
   };
-  vm.runInNewContext(code, { penpot, TextEncoder, setTimeout, clearTimeout,
-    console: { error: (...args) => errors.push(args) } });
+  vm.runInNewContext(code, { penpot, TextEncoder, setTimeout: customSetTimeout,
+    clearTimeout: customClearTimeout, console: { error: (...args) => errors.push(args) } });
   function request(message) {
     const index = messages.length;
     const pending = receive(message);
     if (messages.length > index || !pending) return messages[index];
     return pending.then(() => messages[index]);
   }
-  return { opened, messages, errors, history, penpot, send: receive, apply(extra = {}) {
+  return { opened, messages, errors, history, penpot, penpotEvents, send: receive, apply(extra = {}) {
     return request({ type: 'apply-language', requestId: 1, fileId: 'file-a', language: 'ES', scope: 'page',
       translations: { ES: { 'login.title': 'Hola' } }, ...extra });
   }, switchDirection(direction, extra = {}) {
@@ -1746,4 +1753,155 @@ test('fractional parent and child coordinates tolerate IEEE-754 drift without fa
   assert.equal(retried.layoutConflicts, 0);
   assert.equal(retried.layoutStateComplete, true);
   assert.equal(child.constraintsHorizontal, 'right');
+});
+
+function createFakeTimers() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimeout(fn, delay = 0) {
+      const id = nextId++;
+      timers.set(id, { fn, runAt: now + delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    advance(ms) {
+      const target = now + ms;
+      while (true) {
+        let next = null;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.runAt <= target && (!next || entry.runAt < next.entry.runAt)) {
+            next = { id, entry };
+          }
+        }
+        if (!next) break;
+        now = next.entry.runAt;
+        timers.delete(next.id);
+        next.entry.fn();
+      }
+      now = target;
+    },
+    get pendingCount() { return timers.size; }
+  };
+}
+
+test('multi-page mutations suppress design-context-changed and return inline direction snapshots', async () => {
+  const timers = createFakeTimers();
+  const layers = [rtlText(), rtlText(), rtlText()];
+  const pages = layers.map(layer => page(layer));
+  const app = runtime(pages, {
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    async openPage(id) {
+      this.currentPage = pages.find(candidate => candidate.id === id);
+      app.penpotEvents.pagechange?.(this.currentPage);
+      app.penpotEvents.contentsave?.();
+    }
+  });
+
+  // Queue a pending contentsave right before a mutation; starting the mutation must cancel it.
+  app.penpotEvents.contentsave();
+  assert.equal(timers.pendingCount, 1);
+
+  const applied = await app.apply({
+    requestId: 1,
+    scope: 'file',
+    language: 'ar',
+    translations: { ar: { 'login.title': 'مرحبا' } }
+  });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.changed, 3);
+  assert.equal(applied.scopeDirection, 'mixed');
+  assert.equal(applied.pageId, pages[0].id);
+  timers.advance(1000);
+  assert.equal(app.messages.filter(m => m.type === 'design-context-changed').length, 0);
+
+  const switched = await app.switchDirection('rtl', { requestId: 2, scope: 'file' });
+  assert.equal(switched.ok, true);
+  assert.equal(switched.direction, 'rtl');
+  assert.equal(switched.scopeDirection, 'rtl');
+  assert.equal(switched.pageId, pages[0].id);
+  timers.advance(1000);
+  assert.equal(app.messages.filter(m => m.type === 'design-context-changed').length, 0);
+
+  const restored = await app.restore({ requestId: 3, scope: 'file' });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.restored, 3);
+  assert.equal(restored.scopeDirection, 'ltr');
+  assert.equal(restored.pageId, pages[0].id);
+  timers.advance(1000);
+  assert.equal(app.messages.filter(m => m.type === 'design-context-changed').length, 0);
+});
+
+test('async context drift during a multi-page mutation returns null direction snapshot without mid-mutation emissions', async () => {
+  const timers = createFakeTimers();
+  const first = rtlText(), second = rtlText();
+  const pages = [page(first), page(second)];
+  const foreign = page(rtlText());
+  let finishNavigation;
+  const app = runtime(pages, {
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    openPage() {
+      return new Promise(resolve => { finishNavigation = resolve; });
+    }
+  });
+  const pending = app.switchDirection('rtl', { scope: 'file' });
+  app.penpot.currentPage = foreign;
+  app.penpot.currentFile = { id: 'foreign', pages: [foreign] };
+  app.penpotEvents.filechange?.();
+  app.penpotEvents.pagechange?.();
+  app.penpotEvents.contentsave?.();
+  finishNavigation();
+  const result = await pending;
+  timers.advance(1000);
+  assert.equal(result.type, 'direction-result');
+  assert.equal(result.ok, true);
+  assert.equal(result.scopeDirection, null);
+  assert.equal(result.pageId, null);
+  assert.equal(app.messages.filter(m => m.type === 'design-context-changed').length, 0);
+});
+
+test('contentsave is debounced and rapid pagechange bursts are coalesced', async () => {
+  const timers = createFakeTimers();
+  const app = runtime([page(rtlText())], {
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout
+  });
+  const contextEvents = () => app.messages.filter(m => m.type === 'design-context-changed');
+
+  // Rapid contentsave burst resets the 250ms debounce timer and emits once.
+  app.penpotEvents.contentsave();
+  timers.advance(100);
+  app.penpotEvents.contentsave();
+  timers.advance(200);
+  assert.equal(contextEvents().length, 0);
+  timers.advance(50);
+  assert.deepEqual(contextEvents(), [{ type: 'design-context-changed', reason: 'contentsave' }]);
+
+  // A pending contentsave is superseded by pagechange, and synchronous pagechange bursts coalesce to 1.
+  app.penpotEvents.contentsave();
+  app.penpotEvents.pagechange();
+  app.penpotEvents.pagechange();
+  app.penpotEvents.filechange();
+  await Promise.resolve();
+  assert.equal(contextEvents().length, 2);
+  assert.deepEqual(contextEvents().at(-1), { type: 'design-context-changed', reason: 'navigation' });
+
+  // Additional pagechange events during the 100ms cooldown coalesce into one trailing emit.
+  timers.advance(30);
+  app.penpotEvents.pagechange();
+  timers.advance(30);
+  app.penpotEvents.pagechange();
+  assert.equal(contextEvents().length, 2);
+  timers.advance(40);
+  assert.equal(contextEvents().length, 3);
+  assert.deepEqual(contextEvents().at(-1), { type: 'design-context-changed', reason: 'navigation' });
+
+  // Once quiet, the trailing cooldown expires without emitting again.
+  timers.advance(500);
+  assert.equal(contextEvents().length, 3);
 });
