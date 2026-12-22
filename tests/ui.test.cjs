@@ -2134,3 +2134,98 @@ test('realistic mock focus ignores disabled or hidden controls and full Restore 
   assert.equal(scopeFallbackApp.elements.get('target-direction').disabled, true);
   assert.equal(scopeFallbackApp.document.activeElement, scopeFallbackApp.elements.get('scope'));
 });
+
+test('UI truncates oversized invalid language codes and keys in #status without breaking short codes or surrogates', async () => {
+  const app = await ui({ EN: { greeting: 'Hello' } });
+  const status = app.elements.get('status');
+
+  // Oversized invalid language code is truncated to 40 characters + ellipsis.
+  const longCode = `bad_${'x'.repeat(120)}`;
+  await importFile(app, JSON.stringify({ [longCode]: { greeting: 'Hi' } }));
+  assert.equal(status.classList.contains('error'), true);
+  assert.match(status.textContent, new RegExp(`Invalid language code: bad_${'x'.repeat(36)}…\\. Use codes`));
+  assert.equal(status.textContent.includes(longCode), false);
+
+  // Oversized key with an invalid value is truncated to 40 characters + ellipsis.
+  const longKey = `section.${'k'.repeat(80)}`;
+  await importFile(app, JSON.stringify({ EN: { [longKey]: 42 } }));
+  assert.equal(status.classList.contains('error'), true);
+  assert.match(status.textContent, new RegExp(`EN\\.section\\.${'k'.repeat(32)}… must be a string`));
+  assert.equal(status.textContent.includes(longKey), false);
+
+  // Surrogate-pair characters are truncated on code-point boundaries without lone surrogates.
+  const emojiCode = '🌍'.repeat(50);
+  await importFile(app, JSON.stringify({ [emojiCode]: { greeting: 'Hi' } }));
+  assert.equal(status.classList.contains('error'), true);
+  assert.ok(status.textContent.includes(`Invalid language code: ${'🌍'.repeat(40)}….`));
+  assert.equal(status.textContent.isWellFormed(), true);
+
+  // Short invalid language code is displayed verbatim without an ellipsis.
+  await importFile(app, JSON.stringify({ '123_bad': { greeting: 'Hi' } }));
+  assert.equal(status.classList.contains('error'), true);
+  assert.ok(status.textContent.includes('Invalid language code: 123_bad.'));
+  assert.equal(status.textContent.includes('123_bad…'), false);
+
+  // Failed imports leave the previous valid dictionary intact.
+  assert.equal(app.elements.get('language').children.length, 2);
+});
+
+test('shipped plugin/ui.js runs in strict mode without leaking top-level globals', () => {
+  const uiCode = readFileSync(path.join(pluginDirectory, scriptSource), 'utf8');
+  const elements = new Map();
+  for (const id of ['language', 'scope', 'status', 'translation-file', 'choose-file', 'source',
+    'apply', 'restore', 'forget', 'remember-status', 'switch-direction',
+    'target-direction', 'direction-choice', 'direction-status']) {
+    elements.set(id, {
+      value: id === 'scope' ? defaultScope : '',
+      disabled: false,
+      hidden: false,
+      textContent: '',
+      files: [],
+      children: [],
+      replaceChildren(...items) { this.children = items; },
+      classList: { toggle() {}, contains() { return false; } },
+      listeners: {},
+      addEventListener(name, fn) { this.listeners[name] = fn; }
+    });
+  }
+  const parent = { postMessage() {} };
+  const initialGlobals = {
+    document: { activeElement: null, getElementById: id => elements.get(id) },
+    parent,
+    window: { parent, addEventListener() {} },
+    Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
+    TextEncoder,
+    TextDecoder
+  };
+  const expectedKeys = Object.getOwnPropertyNames(initialGlobals).sort();
+  const context = vm.createContext(initialGlobals);
+  vm.runInContext(uiCode, context, { filename: scriptSource });
+  assert.deepEqual(Object.getOwnPropertyNames(context).sort(), expectedKeys);
+  assert.equal(context.translations, undefined);
+  assert.equal(context.validateDictionary, undefined);
+  assert.equal(context.setStatus, undefined);
+  assert.equal(context.languageNames, undefined);
+
+  // Strict mode turns non-writable property assignments into thrown TypeErrors instead of silent no-ops.
+  const frozenRemember = {
+    disabled: false,
+    hidden: false,
+    classList: { toggle() {}, contains() { return false; } },
+    addEventListener() {}
+  };
+  Object.defineProperty(frozenRemember, 'textContent', { value: '', writable: false, enumerable: true });
+  elements.set('remember-status', frozenRemember);
+  const strictContext = vm.createContext({
+    document: { activeElement: null, getElementById: id => elements.get(id) },
+    parent,
+    window: { parent, addEventListener() {} },
+    Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
+    TextEncoder,
+    TextDecoder
+  });
+  assert.throws(
+    () => vm.runInContext(uiCode, strictContext, { filename: scriptSource }),
+    { name: 'TypeError', message: /read only property/ }
+  );
+});
