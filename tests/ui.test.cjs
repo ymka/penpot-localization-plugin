@@ -29,7 +29,8 @@ async function ui(data, options = {}) {
     elements.set(id, { value: id === 'scope' ? defaultScope : '', disabled: false,
       hidden: new RegExp(`<[^>]+id="${id}"[^>]*\\bhidden\\b`).test(html),
       clicks: 0, click() { this.clicks++; },
-      textContent: id === 'source' ? 'Source: no file selected' : '', files: [], children: [], replaceChildren(...options) { this.children = options; },
+      textContent: id === 'source' ? 'Source: no file selected'
+        : id === 'choose-file' ? 'Choose JSON file…' : '', files: [], children: [], replaceChildren(...options) { this.children = options; },
       classList: {
         toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
         contains(name) { return classes.has(name); }
@@ -145,8 +146,37 @@ async function ui(data, options = {}) {
     console: { error() {} }
   });
   const document = { activeElement: null, getElementById: id => elements.get(id) };
-  for (const element of elements.values()) {
-    element.focus = () => { document.activeElement = element; };
+  for (const [id, element] of elements.entries()) {
+    let disabled = element.disabled;
+    let hidden = element.hidden;
+    const isFocusable = () => !disabled && !hidden
+      && (id !== 'target-direction' || !elements.get('direction-choice').hidden);
+    Object.defineProperties(element, {
+      disabled: {
+        enumerable: true,
+        get() { return disabled; },
+        set(value) {
+          disabled = Boolean(value);
+          if (disabled && document.activeElement === element) document.activeElement = null;
+        }
+      },
+      hidden: {
+        enumerable: true,
+        get() { return hidden; },
+        set(value) {
+          hidden = Boolean(value);
+          if (hidden && document.activeElement === element) document.activeElement = null;
+          if (hidden && id === 'direction-choice'
+              && document.activeElement === elements.get('target-direction')) {
+            document.activeElement = null;
+          }
+        }
+      }
+    });
+    element.focus = () => {
+      if (!isFocusable()) return;
+      document.activeElement = element;
+    };
   }
   const context = vm.createContext({
     document, parent,
@@ -1874,4 +1904,142 @@ test('importing after a failed startup load rejects cleanly without half-loaded 
   assert.match(noFileId.elements.get('status').textContent,
     /Cannot import translations:.*reopen the plugin/i);
   assert.equal(noFileId.elements.get('status').classList.contains('error'), true);
+});
+
+test('HTML preserves file button accessible name, limits live regions, and styles target-direction consistently', async () => {
+  assert.doesNotMatch(html, /<label\b[^>]*\bfor="choose-file"/);
+  assert.match(html, /<h2>Translation JSON<\/h2>/);
+  assert.match(html, /<button id="choose-file"[^>]*>Choose JSON file…<\/button>/);
+
+  const selectControls = html.match(/<div class="select-control">[\s\S]*?<\/div>/g) || [];
+  assert.equal(selectControls.length, 3, 'scope, language, and target-direction share .select-control');
+  for (const id of ['scope', 'language', 'target-direction']) {
+    const control = selectControls.find(block => block.includes(`id="${id}"`));
+    assert.ok(control, `expected #${id} inside .select-control`);
+    assert.match(control, /<svg\b[^>]*aria-hidden="true"[^>]*focusable="false"/);
+  }
+
+  const liveRegionIds = Array.from(
+    html.matchAll(/<[^>]*\bid="([^"]+)"[^>]*(?:role="status"|aria-live=)[^>]*>/g),
+    match => match[1]
+  );
+  assert.deepEqual(liveRegionIds, ['remember-status', 'status']);
+  assert.doesNotMatch(html, /<[^>]*\bid="source"[^>]*(?:role="status"|aria-live=)/);
+  assert.doesNotMatch(html, /<[^>]*\bid="direction-status"[^>]*(?:role="status"|aria-live=)/);
+  assert.match(html, /<button id="forget"[^>]*aria-describedby="remember-status"/);
+
+  const app = await ui();
+  assert.equal(app.elements.get('choose-file').textContent, 'Choose JSON file…');
+  await importFile(app, '{"EN":{}}');
+  assert.equal(app.elements.get('choose-file').textContent, 'Replace or reload JSON…');
+  app.elements.get('forget').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.elements.get('choose-file').textContent, 'Choose JSON file…');
+});
+
+test('realistic mock focus ignores disabled or hidden controls and full Restore moves focus to an enabled control', async () => {
+  const layer = { name: 'i18n.title', characters: 'Original' };
+  const page = { findShapes: () => [layer] };
+  const app = await ui({ EN: { title: 'Hello' } }, { currentPage: page });
+  const applyButton = app.elements.get('apply');
+  const restoreButton = app.elements.get('restore');
+
+  // Disabled or hidden controls cannot receive focus.
+  assert.equal(restoreButton.disabled, true);
+  restoreButton.focus();
+  assert.equal(app.document.activeElement, null);
+  assert.equal(app.elements.get('translation-file').hidden, true);
+  app.elements.get('translation-file').focus();
+  assert.equal(app.document.activeElement, null);
+
+  // Full Restore with an active dictionary disables #restore and falls back to #apply.
+  app.elements.get('language').value = 'EN';
+  app.elements.get('language').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(restoreButton.disabled, false);
+  restoreButton.focus();
+  assert.equal(app.document.activeElement, restoreButton);
+  restoreButton.listeners.click();
+  assert.equal(app.document.activeElement, null, 'disabling the focused button clears focus while busy');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(restoreButton.disabled, true);
+  assert.equal(applyButton.disabled, false);
+  assert.equal(app.document.activeElement, applyButton);
+
+  // Partial Restore leaves #restore enabled and keeps focus on #restore.
+  app.elements.get('apply').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  layer.characters = 'Manual edit';
+  restoreButton.focus();
+  restoreButton.listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(restoreButton.disabled, false);
+  assert.equal(app.document.activeElement, restoreButton);
+
+  // Full Restore without a dictionary falls back to #switch-direction when direction is known.
+  const dir = directionalPage('ltr');
+  const dirApp = await ui(undefined, { currentPage: dir.page });
+  const dirSwitch = dirApp.elements.get('switch-direction');
+  const dirRestore = dirApp.elements.get('restore');
+  dirSwitch.listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(dirRestore.disabled, false);
+  assert.equal(dirApp.elements.get('apply').disabled, true);
+  dirRestore.focus();
+  assert.equal(dirApp.document.activeElement, dirRestore);
+  dirRestore.listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(dirRestore.disabled, true);
+  assert.equal(dirSwitch.disabled, false);
+  assert.equal(dirApp.document.activeElement, dirSwitch);
+
+  // Full Restore without a dictionary falls back to #target-direction when direction is unknown.
+  const replies = [];
+  const fallbackApp = await ui(undefined, { currentPage: dir.page, holdRestoreReplies: replies });
+  fallbackApp.elements.get('switch-direction').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const fbRestore = fallbackApp.elements.get('restore');
+  fbRestore.focus();
+  fbRestore.listeners.click();
+  assert.equal(replies.length, 1);
+  fallbackApp.events.message({
+    source: fallbackApp.parent,
+    data: { ...replies[0], restoreAvailable: false, scopeDirection: 'unknown', pageId: dir.page.id }
+  });
+  assert.equal(fbRestore.disabled, true);
+  assert.equal(fallbackApp.elements.get('switch-direction').disabled, true);
+  assert.equal(fallbackApp.elements.get('target-direction').disabled, false);
+  assert.equal(fallbackApp.document.activeElement, fallbackApp.elements.get('target-direction'));
+
+  // Hiding #direction-choice blurs #target-direction and prevents focusing it.
+  fallbackApp.elements.get('direction-choice').hidden = true;
+  assert.equal(fallbackApp.document.activeElement, null);
+  fallbackApp.elements.get('target-direction').focus();
+  assert.equal(fallbackApp.document.activeElement, null);
+
+  // Full Restore without a dictionary falls back to #scope when direction controls are unavailable.
+  const scopeReplies = [];
+  const recoveryReplies = [];
+  const scopeFallbackApp = await ui(undefined, {
+    currentPage: dir.page,
+    holdRestoreReplies: scopeReplies,
+    holdRecoveryReplies: recoveryReplies
+  });
+  // Deliver startup recovery so direction switch is enabled.
+  scopeFallbackApp.events.message({ source: scopeFallbackApp.parent, data: recoveryReplies.shift() });
+  scopeFallbackApp.elements.get('switch-direction').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const sfRestore = scopeFallbackApp.elements.get('restore');
+  sfRestore.focus();
+  sfRestore.listeners.click();
+  assert.equal(scopeReplies.length, 1);
+  scopeFallbackApp.events.message({
+    source: scopeFallbackApp.parent,
+    data: { ...scopeReplies[0], restoreAvailable: false, scopeDirection: null, pageId: null }
+  });
+  assert.equal(sfRestore.disabled, true);
+  assert.equal(scopeFallbackApp.elements.get('apply').disabled, true);
+  assert.equal(scopeFallbackApp.elements.get('switch-direction').disabled, true);
+  assert.equal(scopeFallbackApp.elements.get('target-direction').disabled, true);
+  assert.equal(scopeFallbackApp.document.activeElement, scopeFallbackApp.elements.get('scope'));
 });
