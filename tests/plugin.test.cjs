@@ -2065,3 +2065,123 @@ test('silent no-op text setter does not create a recoveryJournal entry or enable
   assert.equal(mutableText, 'Original');
   assert.equal(restoredLocking.restoreAvailable, false);
 });
+
+test('direction inference ignores unset layers and empty pages while preserving mixed detection', () => {
+  const queryDirection = (app, scope = 'page', requestId = 1) => {
+    app.send({ type: 'recovery-status-request', requestId, fileId: 'file-a', scope });
+    return app.messages.at(-1).direction;
+  };
+
+  // LTR text layers plus an unset (null / undefined) direction layer still infer LTR.
+  const ltrA = rtlText('i18n.login.title', 'Hello');
+  const ltrB = rtlText('Untagged', 'World');
+  const unsetNull = rtlText('UnsetNull', 'Plain');
+  unsetNull.direction = null;
+  const unsetUndefined = rtlText('UnsetUndefined', 'Plain');
+  unsetUndefined.direction = undefined;
+  const board = withPluginData({ id: fixtureId('board'), x: 0, width: 200 });
+  const child = withPluginData({ id: fixtureId('child'), x: 20, width: 30,
+    constraintsHorizontal: 'left', parent: board });
+  board.children = [child];
+  const ltrWithUnsetPage = boardPage(board, child, ltrA, ltrB, unsetNull, unsetUndefined);
+  const unsetApp = runtime([ltrWithUnsetPage]);
+  assert.equal(queryDirection(unsetApp, 'page', 1), 'ltr');
+  // Switching to LTR recognizes the LTR baseline instead of mirroring from an unknown source.
+  const keepLtr = unsetApp.switchDirection('ltr', { requestId: 2 });
+  assert.equal(keepLtr.mirrored, 0);
+  assert.equal(child.x, 20);
+  assert.equal(unsetApp.restore({ requestId: 3 }).ok, true);
+
+  // Language-applied RTL text on an unmirrored LTR layout remains mixed even with an unset layer.
+  const applied = unsetApp.apply({ requestId: 4, language: 'ar',
+    translations: { ar: { 'login.title': 'مرحبا' } } });
+  assert.equal(applied.scopeDirection, 'mixed');
+  assert.equal(queryDirection(unsetApp, 'page', 5), 'mixed');
+
+  // Conflicting explicit directions and mixed layers remain mixed alongside unset layers.
+  const rtlLayer = rtlText('Rtl', 'مرحبا', 'right');
+  rtlLayer.direction = 'rtl';
+  const mixedLayer = rtlText('Mixed', 'Text');
+  mixedLayer.direction = 'mixed';
+  assert.equal(queryDirection(runtime([page(rtlText(), rtlLayer, unsetNull)])), 'mixed');
+  assert.equal(queryDirection(runtime([page(rtlText(), mixedLayer, unsetNull)])), 'mixed');
+  assert.equal(queryDirection(runtime([page(unsetNull)])), 'unknown');
+
+  // A mirrored layout page with zero text layers infers its mirrored direction rather than unknown.
+  const mirroredBoard = withPluginData({ id: fixtureId('board'), x: 0, width: 200 });
+  const mirroredChild = withPluginData({ id: fixtureId('child'), x: 150, width: 30,
+    constraintsHorizontal: 'right', parent: mirroredBoard });
+  mirroredChild.setPluginData('localization.rtl.v1', JSON.stringify({
+    version: 1,
+    layout: {
+      active: 'rtl',
+      baselineDirection: 'ltr',
+      parentId: mirroredBoard.id,
+      baseline: { parentOffsetX: 20, constraintsHorizontal: 'left' },
+      rtlTarget: { parentOffsetX: 150, constraintsHorizontal: 'right' },
+      lastWritten: { parentOffsetX: 150, constraintsHorizontal: 'right' }
+    }
+  }));
+  mirroredBoard.children = [mirroredChild];
+  assert.equal(queryDirection(runtime([boardPage(mirroredBoard, mirroredChild)])), 'rtl');
+
+  const rtlBaselineChild = withPluginData({ id: fixtureId('child'), x: 20, width: 30,
+    constraintsHorizontal: 'left', parent: mirroredBoard });
+  rtlBaselineChild.setPluginData('localization.rtl.v1', JSON.stringify({
+    version: 1,
+    layout: {
+      active: 'rtl',
+      baselineDirection: 'rtl',
+      parentId: mirroredBoard.id,
+      baseline: { parentOffsetX: 150, constraintsHorizontal: 'right' },
+      rtlTarget: { parentOffsetX: 20, constraintsHorizontal: 'left' },
+      lastWritten: { parentOffsetX: 20, constraintsHorizontal: 'left' }
+    }
+  }));
+  mirroredBoard.children = [rtlBaselineChild];
+  assert.equal(queryDirection(runtime([boardPage(mirroredBoard, rtlBaselineChild)])), 'ltr');
+
+  // Multi-page file scope ignores empty pages while keeping mixed and all-empty results accurate.
+  const ltrOnlyPage = page(rtlText());
+  const emptyCoverPage = page();
+  const rtlOnlyPage = page(rtlLayer);
+  assert.equal(queryDirection(runtime([ltrOnlyPage, emptyCoverPage]), 'file'), 'ltr');
+  assert.equal(queryDirection(runtime([ltrOnlyPage, rtlOnlyPage, emptyCoverPage]), 'file'), 'mixed');
+  assert.equal(queryDirection(runtime([emptyCoverPage, page()]), 'file'), 'unknown');
+});
+
+test('BCP-47 script subtags take precedence over base language and ignore non-script positions', () => {
+  for (const language of ['ar-Latn', 'ar-Latn-EG', 'ug-Cyrl', 'fa-Latn', 'ar-afb-Latn',
+    'en-x-arab', 'en-US-x-arab', 'en-u-co-arab', 'en-1996']) {
+    const layer = rtlText();
+    const app = runtime([page(layer)]);
+    const result = app.apply({ language, translations: { [language]: { 'login.title': 'Text' } } });
+    assert.equal(result.rtl, false, language);
+    assert.equal(result.styled, 0, language);
+    assert.equal(layer.direction, 'ltr', language);
+    assert.equal(layer.align, 'left', language);
+  }
+
+  for (const language of ['en-Arab', 'az-Arab-IR', 'zh-yue-Arab',
+    'ar-x-latn', 'ar-u-nu-latn', 'ar-EG-u-nu-latn']) {
+    const layer = rtlText();
+    const app = runtime([page(layer)]);
+    const result = app.apply({ language, translations: { [language]: { 'login.title': 'RTL' } } });
+    assert.equal(result.rtl, true, language);
+    assert.equal(result.styled, 1, language);
+    assert.equal(layer.direction, 'rtl', language);
+    assert.equal(layer.align, 'right', language);
+  }
+
+  // Applying a Latin-script transliteration after Arabic restores the LTR text baseline.
+  const layer = rtlText();
+  const app = runtime([page(layer)]);
+  assert.equal(app.apply({ requestId: 1, language: 'ar',
+    translations: { ar: { 'login.title': 'مرحبا' } } }).rtl, true);
+  assert.deepEqual([layer.direction, layer.align], ['rtl', 'right']);
+  const transliterated = app.apply({ requestId: 2, language: 'ar-Latn',
+    translations: { 'ar-Latn': { 'login.title': 'Marhaba' } } });
+  assert.equal(transliterated.rtl, false);
+  assert.equal(transliterated.styled, 1);
+  assert.deepEqual([layer.direction, layer.align], ['ltr', 'left']);
+});
