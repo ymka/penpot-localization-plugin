@@ -374,13 +374,13 @@ function collectMirroredLayout(shape, candidates, result) {
     }
     const reflectPosition = !flex || (layoutChild && layoutChild.absolute === true);
     if (reflectPosition) {
-      if (![child.x, child.width, shape.x, shape.width].every(Number.isFinite)) {
-        throw new Error("Invalid layout geometry.");
-      }
-      const offset = child.x - shape.x;
-      addManagedLayoutValue(current, rtlTarget, "parentOffsetX", offset,
-        shape.width - offset - child.width);
-      if (!addManagedLayoutValue(current, rtlTarget, "constraintsHorizontal",
+      const finiteGeometry = [child.x, child.width, shape.x, shape.width].every(Number.isFinite);
+      const offset = finiteGeometry ? child.x - shape.x : NaN;
+      if (!finiteGeometry
+          || !addManagedLayoutValue(current, rtlTarget, "parentOffsetX", offset,
+            shape.width - offset - child.width)) {
+        recordLayoutSkip(result, "unsupported");
+      } else if (!addManagedLayoutValue(current, rtlTarget, "constraintsHorizontal",
         child.constraintsHorizontal, swapHorizontal(child.constraintsHorizontal))) {
         recordLayoutSkip(result, "unsupported");
       }
@@ -533,6 +533,7 @@ function planLayout(page, direction, sourceDirection, result, rememberedPageDire
   } catch (error) {
     recordPageFailure(result, page.id);
     console.error("Cannot inspect page layout.");
+    return;
   }
   for (const candidate of candidates.values()) {
     try {
@@ -550,7 +551,7 @@ function planLayout(page, direction, sourceDirection, result, rememberedPageDire
       const active = direction === baselineDirection ? "baseline" : "rtl";
       const shape = candidate.shape;
       const fields = activeSection ? Object.keys(activeSection.baseline) : Object.keys(candidate.current)
-        .filter(field => candidate.current[field] !== candidate.rtlTarget[field]);
+        .filter(field => !sameRecord(candidate.current[field], candidate.rtlTarget[field]));
       if (!fields.length) continue;
       const parentId = fields.includes("parentOffsetX") ? shape.parent?.id : undefined;
       if (fields.includes("parentOffsetX") && !isValidId(parentId)
@@ -595,6 +596,7 @@ function planPageDirection(page, layers, direction, result) {
     || inferLayoutDirection(layers, allPageShapes(page.proxy));
   const source = isDirection(inferred) ? inferred : oppositeDirection(direction);
   planLayout(page, direction, source, result, Boolean(previous));
+  if (result.failedPageIds.has(page.id)) return null;
   return { pageId: page.id, previous, direction, pending: `pending:${source}:${direction}` };
 }
 
@@ -653,6 +655,7 @@ function planApply(context, strings, language, direction = null) {
       console.error("Cannot inspect a page.");
       continue;
     }
+    if (result.failedPageIds.has(page.id)) continue;
     for (const layer of textLayers) {
       if (direction) {
         planTextDirection(page.id, layer, direction, result);
@@ -767,7 +770,8 @@ function managedValues(shape, fields, kind, parentOrigin) {
     else if (field === "parentOffsetX") {
       const parentX = parentOrigin ?? shape.parent?.x;
       const expectedOffset = fields[field];
-      result[field] = shape.x === parentX + expectedOffset ? expectedOffset : shape.x - parentX;
+      result[field] = sameRecord(shape.x, parentX + expectedOffset)
+        ? expectedOffset : shape.x - parentX;
     }
     else if (["leftMargin", "rightMargin", "alignSelf"].includes(field)) {
       result[field] = shape.layoutChild && shape.layoutChild[field];
