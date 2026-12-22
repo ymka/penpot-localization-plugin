@@ -10,7 +10,7 @@
     body { margin: 0; padding: 18px; background: light-dark(#fff, #202127); color: light-dark(#24252a, #f4f4f6); font-size: 13px; }
     h1 { font-size: 17px; margin: 0 0 8px; }
     p { line-height: 1.45; color: light-dark(#565963, #bcbfc9); margin: 6px 0 14px; }
-    label { display: block; margin: 14px 0 7px; font-weight: 600; }
+    h2, label { display: block; margin: 14px 0 7px; font-size: inherit; font-weight: 600; }
     #source { overflow-wrap: anywhere; font-weight: 600; color: inherit; }
     select, button { width: 100%; border-radius: 6px; font: inherit; padding: 10px 12px; }
     select, button { border: 1px solid light-dark(#bcc1cb, #60646d); background: light-dark(#fff, #2d3037); color: inherit; }
@@ -35,13 +35,13 @@
   <h1>Localization</h1>
   <p>Choose the scope, then change the language to update tagged text automatically.</p>
 
-  <label for="choose-file">Translation JSON</label>
-  <p id="source" role="status" aria-live="polite">Source: no file selected</p>
+  <h2>Translation JSON</h2>
+  <p id="source">Source: no file selected</p>
   <button id="choose-file" type="button" aria-describedby="source file-help">Choose JSON file…</button>
   <input id="translation-file" type="file" accept=".json,application/json" aria-label="Import translation JSON" hidden>
   <small id="file-help">Choose a JSON file from your device (up to 1 MiB). A copy and your language are saved in this browser for this design file. Reimporting reapplies the selected language to the chosen scope.</small>
   <small id="remember-status" role="status" aria-live="polite">Loading saved file…</small>
-  <button id="forget" type="button" disabled>Forget saved file</button>
+  <button id="forget" type="button" aria-describedby="remember-status" disabled>Forget saved file</button>
 
   <label for="scope">Apply to</label>
   <div class="select-control">
@@ -61,14 +61,17 @@
   </div>
   <small id="language-help">Changing language applies immediately. Reopening only restores your choices. Use the button to apply again, including to newly added text.</small>
   <button id="apply" type="button" disabled>Apply to current page</button>
-  <small id="direction-status" role="status" aria-live="polite">Checking direction…</small>
+  <small id="direction-status">Checking direction…</small>
   <div id="direction-choice" hidden>
     <label for="target-direction">Target direction</label>
-    <select id="target-direction" aria-describedby="direction-status" disabled>
-      <option value="" disabled selected>Choose a direction</option>
-      <option value="ltr">Left to right (LTR)</option>
-      <option value="rtl">Right to left (RTL)</option>
-    </select>
+    <div class="select-control">
+      <select id="target-direction" aria-describedby="direction-status" disabled>
+        <option value="" disabled selected>Choose a direction</option>
+        <option value="ltr">Left to right (LTR)</option>
+        <option value="rtl">Right to left (RTL)</option>
+      </select>
+      <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </div>
   </div>
   <button id="switch-direction" type="button" aria-describedby="direction-status" hidden disabled>Switch direction</button>
   <button id="restore" type="button" aria-describedby="recovery-help" disabled>Restore current page</button>

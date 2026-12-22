@@ -196,6 +196,21 @@ function applyDirectionContext(scope, direction, pageId, layoutStateComplete) {
   if (reverseDirection()) directionSelect.value = "";
 }
 
+function canFocus(element) {
+  return Boolean(element) && !element.disabled && !element.hidden
+    && (element !== directionSelect || !directionChoice.hidden);
+}
+
+function focusFirstAvailable(candidates) {
+  for (const element of candidates) {
+    if (canFocus(element)) {
+      element.focus();
+      return true;
+    }
+  }
+  return false;
+}
+
 function updateControls() {
   const busy = isBusy();
   const hasSelection = translations && languageSelect.value && fileId;
@@ -220,11 +235,6 @@ function updateControls() {
   directionButton.hidden = !directionContext;
   directionButton.disabled = busy || blockingRecovery || directionButton.hidden || !target;
   directionButton.textContent = target ? `Switch to ${target.toUpperCase()}` : "Switch direction";
-  if (!busy && !blockingRecovery && restoreDirectionFocus) {
-    if (!directionButton.disabled) directionButton.focus();
-    else if (!directionSelect.disabled) directionSelect.focus();
-    restoreDirectionFocus = false;
-  }
   applyButton.disabled = busy || !hasSelection;
   applyButton.textContent = pendingApply && !pendingApply.direction ? "Applying…" : needsRetry ? "Try again"
     : scopeSelect.value === "file" ? "Apply to all pages" : "Apply to current page";
@@ -232,13 +242,17 @@ function updateControls() {
   restoreButton.textContent = pendingRestore ? "Restoring…"
     : scopeSelect.value === "file" ? "Restore all pages" : "Restore current page";
   forgetButton.disabled = busy || !fileId;
+  if (!busy && !blockingRecovery && restoreDirectionFocus) {
+    restoreDirectionFocus = false;
+    focusFirstAvailable([directionButton, directionSelect, applyButton, scopeSelect, chooseFileButton]);
+  }
   if (!busy && restoreApplyFocus) {
     restoreApplyFocus = false;
-    applyButton.focus();
+    focusFirstAvailable([applyButton, directionButton, directionSelect, scopeSelect, chooseFileButton]);
   }
   if (!busy && restoreRestoreFocus) {
     restoreRestoreFocus = false;
-    restoreButton.focus();
+    focusFirstAvailable([restoreButton, applyButton, directionButton, directionSelect, scopeSelect, chooseFileButton]);
   }
 }
 
