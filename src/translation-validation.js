@@ -1,13 +1,14 @@
 // Translation and saved-import rules work on plain data independently of Penpot storage.
 function createTranslationValidation(ErrorType = Error) {
   const MAX_BYTES = 1024 * 1024;
+  const textEncoder = new TextEncoder();
 
   function validateSavedImport(record) {
     if (!record || typeof record !== "object" || Array.isArray(record)
         || Object.keys(record).length !== 4 || record.version !== 1
         || typeof record.name !== "string" || !record.name.length || record.name.length > 1024
         || typeof record.text !== "string" || record.text.length > MAX_BYTES
-        || new TextEncoder().encode(record.text).length > MAX_BYTES
+        || textEncoder.encode(record.text).length > MAX_BYTES
         || typeof record.language !== "string" || record.language.length > 35) {
       throw new ErrorType("Invalid saved import.");
     }
@@ -46,7 +47,7 @@ function createTranslationValidation(ErrorType = Error) {
       throw new ErrorType("Invalid translation dictionary.");
     }
     if (typeof serialized !== "string"
-        || new TextEncoder().encode(serialized).length > MAX_BYTES) {
+        || textEncoder.encode(serialized).length > MAX_BYTES) {
       throw new ErrorType("Translation dictionary exceeds the 1 MiB limit.");
     }
     if (allowEmptySelection && selectedLanguage === "") return null;

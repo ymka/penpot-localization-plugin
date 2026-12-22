@@ -181,9 +181,12 @@ async function ui(data, options = {}) {
   const context = vm.createContext({
     document, parent,
     window: { parent, addEventListener: (name, fn) => { events[name] = fn; } },
-    Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; }, TextEncoder, TextDecoder,
+    Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
+    TextEncoder: options.uiTextEncoder || TextEncoder,
+    TextDecoder: options.uiTextDecoder || TextDecoder,
     fetch: () => { throw new Error("Unexpected network request"); }
   });
+  if (options.beforeUiRun) options.beforeUiRun(context);
   const scriptPath = path.join(pluginDirectory, scriptSource);
   vm.runInContext(readFileSync(scriptPath, 'utf8'), context, { filename: scriptPath });
   await new Promise(resolve => setImmediate(resolve));
@@ -2227,5 +2230,214 @@ test('shipped plugin/ui.js runs in strict mode without leaking top-level globals
   assert.throws(
     () => vm.runInContext(uiCode, strictContext, { filename: scriptSource }),
     { name: 'TypeError', message: /read only property/ }
+  );
+});
+
+test('all 10 built-in RTL base language codes display readable English names', async () => {
+  const expected = [
+    ['ar', 'Arabic (ar)'],
+    ['ckb', 'Central Kurdish (ckb)'],
+    ['ckb-IQ', 'Central Kurdish (ckb-IQ)'],
+    ['dv', 'Divehi (dv)'],
+    ['fa', 'Persian (fa)'],
+    ['he', 'Hebrew (he)'],
+    ['ps', 'Pashto (ps)'],
+    ['sd', 'Sindhi (sd)'],
+    ['ug', 'Uyghur (ug)'],
+    ['ug-Arab', 'Uyghur (ug-Arab)'],
+    ['ur', 'Urdu (ur)'],
+    ['yi', 'Yiddish (yi)']
+  ];
+  const data = Object.fromEntries(expected.map(([code]) => [code, { title: code }]));
+  const app = await ui(data);
+  const options = app.elements.get('language').children.slice(1).map(option => [option.value, option.text]);
+  assert.deepEqual(options, expected);
+
+  // Every built-in RTL base code in src/plugin.js has a human-readable English display name.
+  const pluginSource = readFileSync(path.join(__dirname, '..', 'src', 'plugin.js'), 'utf8');
+  const match = pluginSource.match(/const RTL_BASE_LANGUAGES = new Set\(\[([^\]]+)\]\)/);
+  assert.ok(match, 'RTL_BASE_LANGUAGES should be declared in src/plugin.js');
+  const baseCodes = Array.from(match[1].matchAll(/"([a-z]+)"/g), m => m[1]);
+  assert.equal(baseCodes.length, 10);
+  const labelsByCode = new Map(options);
+  for (const code of baseCodes) {
+    const label = labelsByCode.get(code);
+    assert.ok(label && label !== code && label.endsWith(` (${code})`),
+      `Expected readable English name for built-in RTL code ${code}, got ${label}`);
+  }
+});
+
+test('import errors render with clean single punctuation without double periods', async () => {
+  const app = await ui();
+  const status = app.elements.get('status');
+
+  // Validation error already ending with a period does not get a second period.
+  await importFile(app, '{}', { size: 1024 * 1024 + 1,
+    arrayBuffer: () => { throw new Error('must not read'); } });
+  assert.equal(
+    status.textContent,
+    'Cannot import translations: Translation JSON exceeds the 1 MiB limit. Choose another JSON file to continue.'
+  );
+  assert.equal(status.textContent.includes('..'), false);
+
+  await importFile(app, '{"EN":[]}');
+  assert.equal(
+    status.textContent,
+    'Cannot import translations: EN must contain a flat object of translation strings. Choose another JSON file to continue.'
+  );
+  assert.equal(status.textContent.includes('..'), false);
+
+  // Unpunctuated errors (such as browser read errors and JSON SyntaxErrors) receive a single period.
+  await importFile(app, '{}', { arrayBuffer: async () => { throw new Error('Cannot read file'); } });
+  assert.equal(
+    status.textContent,
+    'Cannot import translations: Cannot read file. Choose another JSON file to continue.'
+  );
+  assert.equal(status.textContent.includes('..'), false);
+
+  await importFile(app, '{');
+  assert.match(status.textContent, /^Cannot import translations: .+\. Choose another JSON file to continue\.$/);
+  assert.equal(status.textContent.includes('..'), false);
+
+  // Follow-up text when a previous dictionary is already loaded also renders cleanly.
+  await importFile(app, '{"EN":{"title":"Hello"}}');
+  await importFile(app, new Uint8Array([0xff, 0xfe]));
+  assert.equal(
+    status.textContent,
+    'Cannot import translations: Translation JSON must use valid UTF-8. Previous translations are still available.'
+  );
+  assert.equal(status.textContent.includes('..'), false);
+});
+
+test('busy checks use isBusy() consistently and block handlers during pending context requests', async () => {
+  const uiCode = readFileSync(path.join(pluginDirectory, scriptSource), 'utf8');
+  assert.equal(uiCode.includes('loading || pendingApply || pendingRestore'), false);
+
+  const contextReplies = [];
+  const layer = { id: 'layer-1', name: 'i18n.title', characters: 'Before', direction: 'ltr', textAlign: 'left' };
+  const app = await ui(undefined, {
+    currentPage: { id: 'page-1', findShapes: () => [layer] },
+    holdContextReplies: contextReplies
+  });
+
+  // Load an initial dictionary by resolving its context request, then apply so restore is available.
+  const firstImport = importFile(app, '{"EN":{"title":"Hello"},"ES":{"title":"Hola"}}');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(contextReplies.length, 1);
+  app.events.message({ source: app.parent, data: contextReplies.shift() });
+  await firstImport;
+  app.elements.get('language').value = 'EN';
+  app.elements.get('language').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const messagesBefore = app.messages.length;
+  const storageBefore = app.storageRequests.length;
+  const recoveryBefore = app.recoveryRequests.length;
+
+  // Start a second import whose design-context-request stays pending.
+  const secondImport = importFile(app, '{"FR":{"title":"Bonjour"}}');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(contextReplies.length, 1);
+
+  // All interactive handlers should be blocked while busy (loading + pendingContext).
+  const chooseClicksBefore = app.elements.get('translation-file').clicks;
+  app.elements.get('choose-file').listeners.click();
+  assert.equal(app.elements.get('translation-file').clicks, chooseClicksBefore);
+
+  app.elements.get('language').value = 'ES';
+  app.elements.get('language').listeners.change();
+  app.elements.get('scope').value = 'file';
+  app.elements.get('scope').listeners.change();
+  app.elements.get('forget').listeners.click();
+  app.elements.get('apply').listeners.click();
+  app.elements.get('restore').listeners.click();
+  app.elements.get('switch-direction').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(app.messages.length, messagesBefore);
+  assert.equal(app.storageRequests.length, storageBefore);
+  assert.equal(app.recoveryRequests.length, recoveryBefore);
+
+  // Release the held context reply so the second import completes cleanly.
+  app.events.message({ source: app.parent, data: contextReplies.shift() });
+  await secondImport;
+  assert.deepEqual(app.elements.get('language').children.map(option => option.value), ['', 'FR']);
+});
+
+test('saved-import loading parses and encodes JSON once on the UI side and reuses TextEncoder and TextDecoder', async () => {
+  let encoderCreations = 0;
+  let encodeCalls = 0;
+  class CountingTextEncoder {
+    constructor() {
+      encoderCreations++;
+      this._encoder = new TextEncoder();
+    }
+    encode(input) {
+      encodeCalls++;
+      return this._encoder.encode(input);
+    }
+  }
+  let decoderCreations = 0;
+  let decodeCalls = 0;
+  class CountingTextDecoder {
+    constructor(label, options) {
+      decoderCreations++;
+      this._decoder = new TextDecoder(label, options);
+    }
+    decode(input) {
+      decodeCalls++;
+      return this._decoder.decode(input);
+    }
+  }
+  let jsonParseCalls = 0;
+  const savedRecord = {
+    version: 1,
+    name: 'saved.json',
+    text: JSON.stringify({ EN: { title: 'Hello' }, ckb: { title: 'سڵاو' } }),
+    language: 'ckb'
+  };
+  const storage = new Map([['localization.saved-import.v1:file-a', JSON.stringify(savedRecord)]]);
+
+  const app = await ui(undefined, {
+    storage,
+    uiTextEncoder: CountingTextEncoder,
+    uiTextDecoder: CountingTextDecoder,
+    beforeUiRun(context) {
+      const vmJson = vm.runInContext('JSON', context);
+      const originalParse = vmJson.parse;
+      vmJson.parse = (...args) => {
+        jsonParseCalls++;
+        return originalParse.apply(vmJson, args);
+      };
+    }
+  });
+
+  assert.equal(encoderCreations, 1);
+  assert.equal(decoderCreations, 1);
+  assert.equal(encodeCalls, 1, 'saved-import loading should encode JSON text only once');
+  assert.equal(jsonParseCalls, 1, 'saved-import loading should parse JSON text only once');
+  assert.equal(decodeCalls, 0);
+  assert.equal(app.elements.get('language').value, 'ckb');
+  assert.deepEqual(
+    app.elements.get('language').children.slice(1).map(option => [option.value, option.text]),
+    [['EN', 'English (EN)'], ['ckb', 'Central Kurdish (ckb)']]
+  );
+
+  // Subsequent imports (including recovery after a fatal UTF-8 decode error) reuse the same instances.
+  await importFile(app, new Uint8Array([0xff, 0xfe]));
+  assert.match(app.elements.get('status').textContent, /valid UTF-8/);
+  assert.equal(encoderCreations, 1);
+  assert.equal(decoderCreations, 1);
+  assert.equal(decodeCalls, 1);
+
+  await importFile(app, '\uFEFF{"DE":{"title":"Hallo"}}');
+  assert.equal(encoderCreations, 1);
+  assert.equal(decoderCreations, 1);
+  assert.equal(decodeCalls, 2);
+  assert.equal(encodeCalls, 2);
+  assert.equal(jsonParseCalls, 2);
+  assert.deepEqual(
+    app.elements.get('language').children.slice(1).map(option => [option.value, option.text]),
+    [['DE', 'German (DE)']]
   );
 });
