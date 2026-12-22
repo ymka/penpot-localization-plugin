@@ -1229,6 +1229,7 @@ async function executeAcrossPages(context, pages, plan, executePage) {
   try {
     for (const page of pages) {
       if (!isActivePage(context.fileId, activePageId)
+          || !Array.isArray(penpot.currentFile.pages)
           || !penpot.currentFile.pages.some(candidate => candidate?.id === page.id)) {
         recordPageFailure(plan, page.id);
         continue;
@@ -1297,7 +1298,9 @@ function executeApply(context, plan) {
           actualText = operation.after;
           readbackFailed = true;
         }
-        recordRecovery(operation, actualText);
+        if (readbackFailed || actualText !== operation.before) {
+          recordRecovery(operation, actualText);
+        }
         if (!readbackFailed && actualText === operation.after) execution.changed += 1;
         else plan.failed += 1;
       } catch (error) {
@@ -1454,11 +1457,15 @@ function planRestore(context) {
     let shapes;
     try {
       shapes = allPageShapes(page.proxy);
+    } catch (error) {
+      recordPageFailure(result, page.id);
+      continue;
+    }
+    try {
       const previous = readPageDirection(page.proxy);
       if (previous) result.pageOperations.push({ pageId: page.id, previous });
     } catch (error) {
       recordPageFailure(result, page.id);
-      continue;
     }
     for (const shape of shapes) {
       const inspected = inspectRtlMetadata(shape);

@@ -444,6 +444,11 @@ function receiveRecoveryStatus(result) {
 async function importTranslations() {
   const file = fileInput.files[0];
   if (!file || loading || pendingApply || pendingRestore) return;
+  if (!fileId) {
+    fileInput.value = "";
+    setStatus("Cannot import translations: Open the intended design file and reopen the plugin.", true);
+    return;
+  }
   pendingStorage = null;
   setLoading(true);
   setStatus("Checking the current design page…");
@@ -452,7 +457,7 @@ async function importTranslations() {
   try {
     if (file.size > MAX_BYTES) throw new Error("Translation JSON exceeds the 1 MiB limit.");
     importContext = await requestDesignContext();
-    if (fileId && importContext.fileId !== fileId) {
+    if (importContext.fileId !== fileId) {
       throw new Error("Design file changed. Reopen the plugin before importing translations.");
     }
     setStatus("Reading translation file…");
