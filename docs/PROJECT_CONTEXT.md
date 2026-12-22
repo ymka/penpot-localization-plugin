@@ -18,7 +18,7 @@
 | `plugin/plugin.js` | Checked-in runtime script generated from `src/` by `scripts/build_plugin.py`. |
 | `plugin/index.html` | Accessible UI markup and styles; loads `./ui.js` at the end of the body. |
 | `plugin/ui.js` | Local file import (`File.arrayBuffer()` + fatal UTF-8 decode), dictionary validation, saved-copy preselection, scope/direction/apply/restore controls, correlated messaging, and text-only status rendering. |
-| `server.py` | Local development server serving `plugin/` at the URL root on `127.0.0.1:4400` with an explicit asset allowlist, symlink refusal, CORS headers, and no directory listings. |
+| `server.py` | Local development server serving `plugin/` at the URL root on `127.0.0.1:4400` with an explicit asset allowlist, symlink refusal, CORS/PNA headers, explicit UTF-8 MIME types, and no directory listings. |
 
 `scripts/build_plugin.py` concatenates the adapter files in `src/` in a fixed order into `plugin/plugin.js` as a single classic script for [Penpot’s sandbox loader](API_REVIEW.md). The checked-in output allows running the plugin directly from `plugin/`, and CI verifies it stays in sync with `src/`.
 
