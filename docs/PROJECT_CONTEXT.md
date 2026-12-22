@@ -20,7 +20,7 @@
 | `plugin/ui.js` | Local file import (`File.arrayBuffer()` + fatal UTF-8 decode), dictionary validation, saved-copy preselection, scope/direction/apply/restore controls, correlated messaging, and text-only status rendering. |
 | `server.py` | Local development server serving `plugin/` at the URL root on `127.0.0.1:4400` with an explicit asset allowlist, symlink refusal, CORS headers, and no directory listings. |
 
-`scripts/build_plugin.py` concatenates the adapter files in `src/` in a fixed order into `plugin/plugin.js` as a single classic script for [Penpot’s sandbox loader](API_REVIEW.md). The checked-in output allows running the plugin directly from `plugin/`, and CI verifies it stays in sync with `src/`.
+`scripts/build_plugin.py` concatenates the adapter files in `src/` in a fixed order into `plugin/plugin.js` as a single strict-mode IIFE classic script for [Penpot’s sandbox loader](API_REVIEW.md). The checked-in output allows running the plugin directly from `plugin/`, and CI verifies it stays in sync with `src/`.
 
 ## Runtime contracts
 
@@ -30,7 +30,7 @@
 - **Context capture:** Before `File.arrayBuffer()`, the UI requests a correlated file/page identity snapshot from the adapter. Retained-language automatic applies carry that page ID: page-scoped applies reject a changed active page, while file-scoped applies remain valid across active-page navigation.
 - **Independent validation:** The adapter re-validates the full dictionary envelope, selected language/map, scope, design-file ID, optional captured page ID, and own-property membership before planning writes.
 - **Correlation and locking:** Context, status, storage, apply, direction-switch, and restore messages carry positive numeric request IDs. The UI accepts replies only from its parent matching the pending request ID, validates all result fields, ignores foreign/stale/duplicate replies, serializes file reads, allows one mutating/context operation at a time, and releases busy controls in `finally` (including synchronous send failures and malformed replies). Successful apply, direction-switch, and restore results include the inspected `scopeDirection` and `pageId` snapshot (or `null` when active context drifted during an async mutation) so the UI updates `directionContext` inline without issuing a redundant follow-up scan. Host `design-context-changed` emissions are suppressed while a mutation is pending, debounced/coalesced across rapid `contentsave` and `pagechange`/`filechange` bursts, ignored while mutating in the UI, and refreshed in the background without disabling direction controls.
-- **Sanitized diagnostics:** Console logs and UI payloads omit imported keys, design text, shape IDs, property values, and raw host exceptions. Layout failures report a validated fixed-key count map.
+- **Sanitized diagnostics:** Console logs and UI payloads omit imported keys, design text, shape IDs, property values, and raw host exceptions. Adapter operation handlers forward only intentional `PluginError` messages and replace unexpected host errors with generic fallbacks, and UI dictionary validation truncates oversized invalid tokens before rendering `#status`. Layout failures report a validated fixed-key count map.
 
 ### Persistence and recovery data
 

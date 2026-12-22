@@ -1611,16 +1611,9 @@ test('page-level layout traversal error aborts that page without partial writes 
 });
 
 test('sameRecord compares plain records regardless of key insertion order and rejects non-finite numbers', () => {
-  const sandbox = {
-    penpot: {
-      ui: { open() {}, onMessage() {}, sendMessage() {} }
-    },
-    TextEncoder,
-    setTimeout,
-    clearTimeout,
-    console: { error() {} }
-  };
-  vm.runInNewContext(code, sandbox);
+  const rtlMetadataSource = readFileSync(path.join(__dirname, '..', 'src', 'rtl-metadata.js'), 'utf8');
+  const sandbox = {};
+  vm.runInNewContext(rtlMetadataSource, sandbox);
   const { sameRecord } = sandbox;
 
   assert.equal(sameRecord({ x: 10, constraintsHorizontal: 'left' },
@@ -2184,4 +2177,184 @@ test('BCP-47 script subtags take precedence over base language and ignore non-sc
   assert.equal(transliterated.rtl, false);
   assert.equal(transliterated.styled, 1);
   assert.deepEqual([layer.direction, layer.align], ['ltr', 'left']);
+});
+
+test('unexpected host errors are replaced with generic plugin messages while intentional errors stay clear', async () => {
+  // 1. Unexpected host Errors during context capture in recovery status, apply, switch-direction, and restore.
+  const secretHostMessage = 'INTERNAL_PROXY_STATE file=SecretRoadmap page=PrivateBoard';
+  const throwingFileRuntime = (throwAt) => {
+    let fileReads = 0;
+    let pagesReads = 0;
+    const basePage = page(text('i18n.login.title'));
+    const app = runtime([basePage]);
+    const fileObj = {
+      id: 'file-a',
+      get pages() {
+        pagesReads += 1;
+        if (throwAt === 'pages-second' && pagesReads >= 2) {
+          throw new Error(secretHostMessage);
+        }
+        return [basePage];
+      }
+    };
+    if (throwAt === 'currentFile') {
+      Object.defineProperty(app.penpot, 'currentFile', {
+        enumerable: true,
+        configurable: true,
+        get() { throw new Error(secretHostMessage); }
+      });
+    } else if (throwAt === 'spoofedPluginError') {
+      Object.defineProperty(app.penpot, 'currentFile', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const err = new Error(secretHostMessage);
+          err.name = 'PluginError';
+          throw err;
+        }
+      });
+    } else {
+      Object.defineProperty(app.penpot, 'currentFile', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          fileReads += 1;
+          if (throwAt === 'file-after-capture' && fileReads >= 2) {
+            throw new Error(secretHostMessage);
+          }
+          return fileObj;
+        }
+      });
+    }
+    return { app, basePage };
+  };
+
+  // Recovery status context capture host error -> generic message.
+  {
+    const { app } = throwingFileRuntime('currentFile');
+    app.send({ type: 'recovery-status-request', requestId: 10, fileId: 'file-a', scope: 'page' });
+    const reply = app.messages.at(-1);
+    assert.equal(reply.type, 'recovery-status-result');
+    assert.equal(reply.requestId, 10);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error, 'Cannot inspect recovery state.');
+    assert.doesNotMatch(reply.error, /INTERNAL_PROXY_STATE|SecretRoadmap/);
+  }
+
+  // Apply context capture host error and spoofed PluginError -> generic message.
+  for (const mode of ['currentFile', 'spoofedPluginError']) {
+    const { app } = throwingFileRuntime(mode);
+    const reply = await app.apply({ requestId: 11 });
+    assert.equal(reply.type, 'localization-result');
+    assert.equal(reply.requestId, 11);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error, 'Localization failed.');
+    assert.doesNotMatch(reply.error, /INTERNAL_PROXY_STATE|SecretRoadmap/);
+    assert.deepEqual(app.errors, [['Localization failed.']]);
+  }
+
+  // Switch-direction context capture host error -> generic message.
+  {
+    const { app } = throwingFileRuntime('currentFile');
+    const reply = await app.switchDirection('rtl', { requestId: 12 });
+    assert.equal(reply.type, 'direction-result');
+    assert.equal(reply.requestId, 12);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error, 'Localization failed.');
+    assert.doesNotMatch(reply.error, /INTERNAL_PROXY_STATE|SecretRoadmap/);
+  }
+
+  // Restore context capture host error -> generic message.
+  {
+    const { app } = throwingFileRuntime('currentFile');
+    const reply = await app.restore({ requestId: 13 });
+    assert.equal(reply.type, 'restore-result');
+    assert.equal(reply.requestId, 13);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error, 'Recovery failed.');
+    assert.doesNotMatch(reply.error, /INTERNAL_PROXY_STATE|SecretRoadmap/);
+    assert.deepEqual(app.errors, [['Recovery failed.']]);
+  }
+
+  // Unexpected host Error during execution/post-execution in apply and restore -> generic message and lock reset.
+  {
+    const { app } = throwingFileRuntime('pages-second');
+    const reply = await app.apply({ requestId: 14, scope: 'file' });
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error, 'Localization failed.');
+    assert.doesNotMatch(reply.error, /INTERNAL_PROXY_STATE/);
+  }
+  {
+    const { app } = throwingFileRuntime('file-after-capture');
+    const reply = await app.restore({ requestId: 15 });
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error, 'Recovery failed.');
+    assert.doesNotMatch(reply.error, /INTERNAL_PROXY_STATE/);
+  }
+
+  // 2. Intentional PluginError validation and context errors preserve clear messages.
+  const validApp = runtime([page(text('i18n.login.title'))]);
+  validApp.send({ type: 'recovery-status-request', requestId: 20, fileId: 'file-a', scope: 'workspace' });
+  assert.equal(validApp.messages.at(-1).error, 'Unsupported scope.');
+
+  validApp.send({ type: 'recovery-status-request', requestId: 21, fileId: 'other-file', scope: 'page' });
+  assert.equal(validApp.messages.at(-1).error, 'Design file changed. Reopen the plugin before continuing.');
+
+  const invalidDict = await validApp.apply({ requestId: 22, translations: null });
+  assert.equal(invalidDict.ok, false);
+  assert.equal(invalidDict.error, 'Invalid translation dictionary.');
+
+  const missingLang = await validApp.apply({ requestId: 23, language: 'DE' });
+  assert.equal(missingLang.ok, false);
+  assert.equal(missingLang.error, 'Missing translations for the selected language.');
+
+  const invalidCode = await validApp.apply({ requestId: 24, language: '123', translations: { '123': { a: 'b' } } });
+  assert.equal(invalidCode.ok, false);
+  assert.equal(invalidCode.error, 'Invalid language code.');
+
+  const invalidDir = await validApp.switchDirection('diagonal', { requestId: 25 });
+  assert.equal(invalidDir.ok, false);
+  assert.equal(invalidDir.error, 'Invalid direction or page context.');
+
+  const stalePageSwitch = await validApp.switchDirection('rtl', { requestId: 26, pageId: 'other-page' });
+  assert.equal(stalePageSwitch.ok, false);
+  assert.equal(stalePageSwitch.error, 'Page changed. Review the scope and try again.');
+
+  const wrongFileRestore = await validApp.restore({ requestId: 27, fileId: 'other-file' });
+  assert.equal(wrongFileRestore.ok, false);
+  assert.equal(wrongFileRestore.error, 'Design file changed. Reopen the plugin before continuing.');
+});
+
+test('shipped plugin/plugin.js runs in strict mode without leaking top-level globals', () => {
+  const initialGlobals = {
+    penpot: {
+      ui: { open() {}, onMessage() {}, sendMessage() {} }
+    },
+    TextEncoder,
+    setTimeout,
+    clearTimeout,
+    console: { error() {} }
+  };
+  const expectedKeys = Object.getOwnPropertyNames(initialGlobals).sort();
+  vm.runInNewContext(code, initialGlobals);
+  assert.deepEqual(Object.getOwnPropertyNames(initialGlobals).sort(), expectedKeys);
+  assert.equal(initialGlobals.sameRecord, undefined);
+  assert.equal(initialGlobals.translationValidation, undefined);
+  assert.equal(initialGlobals.rtlMetadata, undefined);
+  assert.equal(initialGlobals.PluginError, undefined);
+  assert.equal(initialGlobals.recoveryJournal, undefined);
+
+  // Strict mode turns non-writable property assignments into thrown TypeErrors rather than silent no-ops.
+  const frozenLayer = { id: fixtureId('frozen'), name: 'i18n.login.title' };
+  Object.defineProperty(frozenLayer, 'characters', {
+    value: 'Original',
+    writable: false,
+    enumerable: true
+  });
+  const app = runtime([page(frozenLayer)]);
+  const result = app.apply();
+  assert.equal(result.changed, 0);
+  assert.equal(result.failed, 1);
+  assert.equal(frozenLayer.characters, 'Original');
+  assert.deepEqual(app.errors, [['Cannot update a text layer.']]);
 });

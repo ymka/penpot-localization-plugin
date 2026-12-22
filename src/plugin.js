@@ -36,6 +36,14 @@ const LAYOUT_FAILURE_REASONS = [
 ];
 const CONTENT_SAVE_DEBOUNCE_MS = 250;
 const NAVIGATION_COALESCE_MS = 100;
+class PluginError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "PluginError";
+  }
+}
+
+const translationValidation = createTranslationValidation(PluginError);
 const rtlMetadata = createRtlMetadata(isValidId);
 const recoveryJournal = new Map();
 let mutationPending = false;
@@ -154,31 +162,31 @@ function handleDesignContext(message) {
 
 function captureContext(message) {
   if (message.scope !== "page" && message.scope !== "file") {
-    throw new Error("Unsupported scope.");
+    throw new PluginError("Unsupported scope.");
   }
   const currentPage = penpot.currentPage;
   const currentFile = penpot.currentFile;
   if (!currentPage || !currentFile) {
-    throw new Error("Open a design file and a page before using the plugin.");
+    throw new PluginError("Open a design file and a page before using the plugin.");
   }
   if (!isValidId(currentFile.id) || message.fileId !== currentFile.id) {
-    throw new Error("Design file changed. Reopen the plugin before continuing.");
+    throw new PluginError("Design file changed. Reopen the plugin before continuing.");
   }
   if (message.pageId !== undefined && !isValidId(message.pageId)) {
-    throw new Error("Invalid page context.");
+    throw new PluginError("Invalid page context.");
   }
   if (message.scope === "page" && message.pageId !== undefined
       && message.pageId !== currentPage.id) {
-    throw new Error(message.type === "switch-direction"
+    throw new PluginError(message.type === "switch-direction"
       ? "Page changed. Review the scope and try again."
       : "Page changed while reading translations. Review the scope and apply again.");
   }
   const pages = message.scope === "file" ? currentFile.pages : [currentPage];
-  if (!Array.isArray(pages) || !pages.length) throw new Error("No pages are available.");
+  if (!Array.isArray(pages) || !pages.length) throw new PluginError("No pages are available.");
   const pageIds = new Set();
   for (const page of pages) {
     if (!page || !isValidId(page.id) || pageIds.has(page.id)) {
-      throw new Error("Invalid page context.");
+      throw new PluginError("Invalid page context.");
     }
     pageIds.add(page.id);
   }
@@ -538,7 +546,7 @@ function handleRecoveryStatus(message) {
     });
   } catch (error) {
     sendOperationError(replyType,
-      error instanceof Error ? error.message : "Cannot inspect recovery state.",
+      error instanceof PluginError ? error.message : "Cannot inspect recovery state.",
       message.requestId);
   }
 }
@@ -1086,7 +1094,7 @@ async function handleApply(message) {
   try {
     if (switching && (!isDirection(message.direction)
         || message.scope === "page" && !isValidId(message.pageId))) {
-      throw new Error("Invalid direction or page context.");
+      throw new PluginError("Invalid direction or page context.");
     }
     const strings = switching ? null
       : translationValidation.validateTranslations(message.translations, message.language);
@@ -1133,7 +1141,9 @@ async function handleApply(message) {
     });
   } catch (error) {
     console.error("Localization failed.");
-    sendOperationError(replyType, error instanceof Error ? error.message : "Localization failed.", message.requestId);
+    sendOperationError(replyType,
+      error instanceof PluginError ? error.message : "Localization failed.",
+      message.requestId);
   } finally {
     mutationPending = false;
   }
@@ -1364,7 +1374,9 @@ async function handleRestore(message) {
     });
   } catch (error) {
     console.error("Recovery failed.");
-    sendOperationError(replyType, error instanceof Error ? error.message : "Recovery failed.", message.requestId);
+    sendOperationError(replyType,
+      error instanceof PluginError ? error.message : "Recovery failed.",
+      message.requestId);
   } finally {
     mutationPending = false;
   }
