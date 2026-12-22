@@ -33,7 +33,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 | [`tests/test_server.py`](tests/test_server.py) | Actual `server.py` request handler over in-memory HTTP connections. |
 | [`tests/test_hooks.py`](tests/test_hooks.py) | Workspace hook config and `.agents/hooks/guardrails.py` CLI/handler unit tests. |
 
-[GitHub Actions](.github/workflows/tests.yml) runs all three commands on pull requests and pushes to `main` (Node.js 22, Python 3.14). Automated tests mock Penpot and browser boundaries; verify visual layout, fonts, and undo behavior directly in Penpot on a disposable design file when relevant.
+[GitHub Actions](.github/workflows/tests.yml) runs all three commands on pull requests and pushes to `main` (Node.js 22, Python 3.9 and 3.14). Automated tests mock Penpot and browser boundaries; verify visual layout, fonts, and undo behavior directly in Penpot on a disposable design file when relevant.
 
 ## Reporting issues
 

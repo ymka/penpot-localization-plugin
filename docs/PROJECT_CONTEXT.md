@@ -12,9 +12,12 @@
 | File | Responsibility |
 | --- | --- |
 | `plugin/manifest.json` | Manifest schema version 2, relative runtime entry, content permissions, and `allow:localstorage`. |
-| `src/plugin.js` | Sole Penpot API adapter: handles UI messages, reads/writes the design, and runs apply, direction switch, and restore flows. |
-| `src/translation-validation.js` | Pure validation for plain-data dictionaries and saved import records. |
+| `src/plugin.js` | Sole global Penpot host API entry point: handles UI messages, storage, context capture, multi-page mutation/undo execution, and apply orchestration. |
+| `src/translation-validation.js` | Pure validation and shared input-limit constants (`TRANSLATION_LIMITS`, aligned with `plugin/ui.js`) for plain-data dictionaries and saved import records. |
 | `src/rtl-metadata.js` | Pure validation and transition planning for shape/page RTL recovery metadata. |
+| `src/direction.js` | RTL language/script detection, shape/page RTL metadata I/O, direction inference, and text direction planning. |
+| `src/layout-mirror.js` | Layout mirroring candidate collection, page direction/layout planning, and managed RTL property reads/writes. |
+| `src/recovery.js` | In-memory session text recovery journal and restore planning/execution. |
 | `plugin/plugin.js` | Checked-in runtime script generated from `src/` by `scripts/build_plugin.py`. |
 | `plugin/index.html` | Accessible UI markup and styles; loads `./ui.js` at the end of the body. |
 | `plugin/ui.js` | Local file import (`File.arrayBuffer()` + fatal UTF-8 decode), dictionary validation, saved-copy preselection, scope/direction/apply/restore controls, correlated messaging, and text-only status rendering. |

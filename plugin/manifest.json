@@ -1,7 +1,7 @@
 {
   "version": 2,
   "name": "Penpot Localization",
-  "description": "Switch design text between English, Spanish, French, and Chinese using translation keys.",
+  "description": "Switch tagged design text using local JSON translation files and toggle reversible LTR/RTL text and layout direction.",
   "code": "plugin.js",
   "permissions": ["content:read", "content:write", "allow:localstorage"]
 }

@@ -1,15 +1,29 @@
 // Translation and saved-import rules work on plain data independently of Penpot storage.
+// Keep aligned with plugin/ui.js and README.md#translation-json.
+const TRANSLATION_LIMITS = {
+  maxBytes: 1024 * 1024,
+  maxLanguages: 64,
+  maxLanguageLength: 35,
+  languageCodePattern: /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/,
+  maxEntries: 10000,
+  maxKeyLength: 200,
+  maxValueLength: 20000,
+  maxSavedNameLength: 1024
+};
+
 function createTranslationValidation(ErrorType = Error) {
-  const MAX_BYTES = 1024 * 1024;
+  const MAX_BYTES = TRANSLATION_LIMITS.maxBytes;
   const textEncoder = new TextEncoder();
 
   function validateSavedImport(record) {
     if (!record || typeof record !== "object" || Array.isArray(record)
         || Object.keys(record).length !== 4 || record.version !== 1
-        || typeof record.name !== "string" || !record.name.length || record.name.length > 1024
+        || typeof record.name !== "string" || !record.name.length
+        || record.name.length > TRANSLATION_LIMITS.maxSavedNameLength
         || typeof record.text !== "string" || record.text.length > MAX_BYTES
         || textEncoder.encode(record.text).length > MAX_BYTES
-        || typeof record.language !== "string" || record.language.length > 35) {
+        || typeof record.language !== "string"
+        || record.language.length > TRANSLATION_LIMITS.maxLanguageLength) {
       throw new ErrorType("Invalid saved import.");
     }
     const data = JSON.parse(record.text.replace(/^\uFEFF/, ""));
@@ -22,10 +36,13 @@ function createTranslationValidation(ErrorType = Error) {
       throw new ErrorType("Invalid translation dictionary.");
     }
     const languages = Object.keys(translations);
-    if (!languages.length || languages.length > 64) throw new ErrorType("Invalid language count.");
+    if (!languages.length || languages.length > TRANSLATION_LIMITS.maxLanguages) {
+      throw new ErrorType("Invalid language count.");
+    }
     let entries = 0;
     for (const language of languages) {
-      if (language.length > 35 || !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(language)) {
+      if (language.length > TRANSLATION_LIMITS.maxLanguageLength
+          || !TRANSLATION_LIMITS.languageCodePattern.test(language)) {
         throw new ErrorType("Invalid language code.");
       }
       const strings = translations[language];
@@ -34,9 +51,9 @@ function createTranslationValidation(ErrorType = Error) {
       }
       const keys = Object.keys(strings);
       entries += keys.length;
-      if (entries > 10000 || keys.some(key => !key.trim() || key !== key.trim()
-          || key.length > 200 || typeof strings[key] !== "string"
-          || strings[key].length > 20000)) {
+      if (entries > TRANSLATION_LIMITS.maxEntries || keys.some(key => !key.trim() || key !== key.trim()
+          || key.length > TRANSLATION_LIMITS.maxKeyLength || typeof strings[key] !== "string"
+          || strings[key].length > TRANSLATION_LIMITS.maxValueLength)) {
         throw new ErrorType("Invalid translation entries.");
       }
     }
@@ -51,8 +68,9 @@ function createTranslationValidation(ErrorType = Error) {
       throw new ErrorType("Translation dictionary exceeds the 1 MiB limit.");
     }
     if (allowEmptySelection && selectedLanguage === "") return null;
-    if (typeof selectedLanguage !== "string" || selectedLanguage.length > 35
-        || !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(selectedLanguage)
+    if (typeof selectedLanguage !== "string"
+        || selectedLanguage.length > TRANSLATION_LIMITS.maxLanguageLength
+        || !TRANSLATION_LIMITS.languageCodePattern.test(selectedLanguage)
         || !Object.prototype.hasOwnProperty.call(translations, selectedLanguage)) {
       throw new ErrorType("Missing translations for the selected language.");
     }
