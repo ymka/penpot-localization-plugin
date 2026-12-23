@@ -50,9 +50,12 @@ async function ui(data, options = {}) {
   const storageRequests = [];
   const contextRequests = [];
   const recoveryRequests = [];
+  const postedMessages = [];
+  const parentOrigin = options.parentOrigin !== undefined ? options.parentOrigin : 'https://design.penpot.app';
   let receive;
-  const parent = { postMessage(msg) {
+  const parent = { postMessage(msg, targetOrigin) {
     const message = JSON.parse(JSON.stringify(msg));
+    postedMessages.push({ message, targetOrigin });
     if (['apply-language', 'restore-localization', 'switch-direction'].includes(message.type)) {
       if (options.failApplySend) throw new Error('Cannot post message');
       messages.push(message);
@@ -126,7 +129,7 @@ async function ui(data, options = {}) {
       else if (options.holdRestoreReplies && data.type === 'restore-result') options.holdRestoreReplies.push(data);
       else if (options.holdContextReplies && data.type === 'design-context-result') options.holdContextReplies.push(data);
       else if (options.holdRecoveryReplies && data.type === 'recovery-status-result') options.holdRecoveryReplies.push(data);
-      else queueMicrotask(() => events.message({ source: parent, data: JSON.parse(JSON.stringify(data)) }));
+      else queueMicrotask(() => events.message({ source: parent, origin: parentOrigin, data: JSON.parse(JSON.stringify(data)) }));
     } }
   };
   Object.defineProperties(penpot, {
@@ -178,9 +181,19 @@ async function ui(data, options = {}) {
       document.activeElement = element;
     };
   }
+  const windowObject = {
+    parent,
+    addEventListener: (name, fn) => { events[name] = fn; }
+  };
+  if (options.standalone) {
+    windowObject.parent = windowObject;
+    windowObject.postMessage = parent.postMessage;
+  }
   const context = vm.createContext({
-    document, parent,
-    window: { parent, addEventListener: (name, fn) => { events[name] = fn; } },
+    document,
+    parent: windowObject.parent,
+    window: windowObject,
+    URL,
     Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
     TextEncoder: options.uiTextEncoder || TextEncoder,
     TextDecoder: options.uiTextDecoder || TextDecoder,
@@ -190,7 +203,8 @@ async function ui(data, options = {}) {
   const scriptPath = path.join(pluginDirectory, scriptSource);
   vm.runInContext(readFileSync(scriptPath, 'utf8'), context, { filename: scriptPath });
   await new Promise(resolve => setImmediate(resolve));
-  const app = { elements, events, parent, messages, storageRequests, contextRequests,
+  const app = { elements, events, parent: windowObject.parent, window: windowObject,
+    parentOrigin, postedMessages, messages, storageRequests, contextRequests,
     recoveryRequests, storage,
     penpot, penpotEvents, document, historyEvents };
   if (data !== undefined) await importFile(app, JSON.stringify(data));
@@ -246,9 +260,9 @@ test('status ignores foreign windows and displays parent warnings as text', asyn
     rtl: false, layoutMirrored: false, layoutStateComplete: true,
     scopeDirection: 'ltr', pageId: app.penpot.currentPage.id,
     historyFailed: false, restoreAvailable: true };
-  app.events.message({ source: {}, data: result });
+  app.events.message({ source: {}, origin: app.parentOrigin, data: result });
   assert.equal(status.textContent, initial);
-  app.events.message({ source: app.parent, data: result });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: result });
   assert.match(status.textContent, /Missing translation keys: <img/);
   assert.match(status.textContent, /1 tagged text layer\(s\) inside main component\(s\) were left unchanged/);
   assert.match(status.textContent, /1 component\/grid internal layout\(s\) or main component\(s\) were left unchanged/);
@@ -262,7 +276,7 @@ test('status ignores foreign windows and displays parent warnings as text', asyn
   assert.equal(app.elements.get('apply').textContent, 'Apply to current page');
   app.elements.get('language').value = 'EN';
   app.elements.get('language').listeners.change();
-  app.events.message({ source: app.parent, data: { type: 'localization-result', requestId: replies[1].requestId, ok: false, error: 'Failed' } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { type: 'localization-result', requestId: replies[1].requestId, ok: false, error: 'Failed' } });
   assert.equal(status.textContent, 'Failed');
 });
 
@@ -659,19 +673,19 @@ test('startup locks controls and ignores foreign or stale storage replies', asyn
   assert.equal(app.elements.get('forget').disabled, true);
   await importFile(app, '{"EN":{}}');
   assert.equal(app.storageRequests.length, 1);
-  app.events.message({ source: {}, data: replies[0] });
-  app.events.message({ source: app.parent, data: { ...replies[0], requestId: 99 } });
+  app.events.message({ source: {}, origin: app.parentOrigin, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], requestId: 99 } });
   assert.equal(app.elements.get('translation-file').disabled, true);
-  app.events.message({ source: app.parent, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: replies[0] });
   assert.equal(app.elements.get('translation-file').disabled, false);
   await importFile(app, '{"EN":{}}');
   app.elements.get('language').value = 'EN';
   app.elements.get('language').listeners.change();
-  app.events.message({ source: app.parent, data: { ...replies[1], ok: false } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[1], ok: false } });
   assert.match(app.elements.get('remember-status').textContent, /Saving/);
-  app.events.message({ source: app.parent, data: replies[2] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: replies[2] });
   assert.match(app.elements.get('remember-status').textContent, /Saved for this design/);
-  app.events.message({ source: app.parent, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: replies[0] });
   assert.equal(app.elements.get('language').value, 'EN');
   assert.equal(app.messages.length, 1);
 });
@@ -681,7 +695,7 @@ test('invalid stored data and malformed load replies restore controls without us
     { version: 1, name: 'x', text: ' '.repeat(1024 * 1024 + 1), language: '' }]) {
     const replies = [];
     const app = await ui(undefined, { holdReplies: replies });
-    app.events.message({ source: app.parent, data: { ...replies[0], record, ok: record === null ? 'yes' : true } });
+    app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], record, ok: record === null ? 'yes' : true } });
     assert.equal(app.elements.get('language').disabled, true);
     assert.equal(app.elements.get('translation-file').disabled, false);
     assert.equal(app.elements.get('apply').disabled, true);
@@ -895,19 +909,19 @@ test('applying locks all conflicting actions and only the matching parent result
   assert.equal(app.elements.get('translation-file').clicks, 0);
   assert.equal(writes, 1);
   assert.deepEqual(Array.from(app.storage.entries()), saved);
-  app.events.message({ source: {}, data: replies[0] });
-  app.events.message({ source: app.parent, data: { ...replies[0], requestId: 99 } });
+  app.events.message({ source: {}, origin: app.parentOrigin, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], requestId: 99 } });
   assert.equal(app.elements.get('language').disabled, true);
-  app.events.message({ source: app.parent, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: replies[0] });
   for (const id of controlIds) assert.equal(app.elements.get(id).disabled, false);
   assert.equal(app.elements.get('apply').hidden, false);
   app.elements.get('language').value = 'ES';
   app.elements.get('language').listeners.change();
   const status = app.elements.get('status').textContent;
-  app.events.message({ source: app.parent, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: replies[0] });
   assert.equal(app.elements.get('language').disabled, true);
   assert.equal(app.elements.get('status').textContent, status);
-  app.events.message({ source: app.parent, data: replies[1] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: replies[1] });
   assert.equal(app.elements.get('language').disabled, false);
   assert.equal(writes, 2);
 });
@@ -1018,10 +1032,10 @@ test('scope changes supersede pending recovery-status checks', async () => {
   const secondRequestId = app.recoveryRequests[1].requestId;
   assert.ok(secondRequestId > firstRequestId);
 
-  app.events.message({ source: app.parent,
+  app.events.message({ source: app.parent, origin: app.parentOrigin,
     data: { ...replies[0], requestId: firstRequestId, restoreAvailable: false } });
   assert.equal(app.elements.get('restore').disabled, true, 'the stale page reply is ignored');
-  app.events.message({ source: app.parent,
+  app.events.message({ source: app.parent, origin: app.parentOrigin,
     data: { ...replies[1], requestId: secondRequestId, restoreAvailable: true } });
   assert.equal(app.elements.get('restore').disabled, false,
     'the current file-scope reply controls availability');
@@ -1074,16 +1088,16 @@ test('restore locks controls and ignores malformed, stale and foreign replies', 
   for (const id of ['translation-file', 'choose-file', 'language', 'scope', 'apply', 'restore', 'forget']) {
     assert.equal(app.elements.get(id).disabled, true);
   }
-  app.events.message({ source: {}, data: replies[0] });
-  app.events.message({ source: app.parent, data: { ...replies[0], requestId: 99 } });
+  app.events.message({ source: {}, origin: app.parentOrigin, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], requestId: 99 } });
   assert.equal(app.elements.get('scope').disabled, true);
-  app.events.message({ source: app.parent, data: { ...replies[0], conflicts: -1 } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], conflicts: -1 } });
   assert.match(app.elements.get('status').textContent, /Invalid restore result/);
   assert.equal(app.elements.get('scope').disabled, false);
   assert.equal(app.elements.get('restore').disabled, false);
 
   app.elements.get('restore').listeners.click();
-  app.events.message({ source: app.parent, data: { ...replies[1], scopeDirection: 'sideways' } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[1], scopeDirection: 'sideways' } });
   assert.match(app.elements.get('status').textContent, /Invalid restore result/);
   assert.equal(app.elements.get('restore').disabled, false);
 });
@@ -1096,7 +1110,7 @@ test('malformed matching results release controls with an error instead of showi
     const app = await ui({ EN: {} }, { holdApplyReplies: replies });
     app.elements.get('language').value = 'EN';
     app.elements.get('language').listeners.change();
-    app.events.message({ source: app.parent, data: { ...replies[0], ...malformed } });
+    app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], ...malformed } });
     assert.match(app.elements.get('status').textContent, /Invalid localization result/);
     assert.equal(app.elements.get('language').disabled, false);
     assert.equal(app.elements.get('choose-file').disabled, false);
@@ -1224,10 +1238,10 @@ test('context transport and malformed replies stop imports before file reads and
   const pending = importFile(app, '{"EN":{}}');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(app.elements.get('scope').disabled, true);
-  app.events.message({ source: {}, data: replies[0] });
-  app.events.message({ source: app.parent, data: { ...replies[0], requestId: 99 } });
+  app.events.message({ source: {}, origin: app.parentOrigin, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], requestId: 99 } });
   assert.equal(app.elements.get('scope').disabled, true);
-  app.events.message({ source: app.parent, data: { ...replies[0], pageId: 42 } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], pageId: 42 } });
   await pending;
   assert.match(app.elements.get('status').textContent, /Cannot capture the current design page/);
   assert.equal(app.elements.get('scope').disabled, false);
@@ -1525,11 +1539,11 @@ test('a partial direction switch reports skipped layers and ignores unrelated re
   assert.equal(app.elements.get('translation-file').disabled, true);
   assert.equal(target.disabled, true);
   assert.equal(button.disabled, true);
-  app.events.message({ source: {}, data: replies[0] });
-  app.events.message({ source: app.parent, data: { ...replies[0], type: 'localization-result' } });
+  app.events.message({ source: {}, origin: app.parentOrigin, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], type: 'localization-result' } });
   assert.equal(button.disabled, true);
 
-  app.events.message({ source: app.parent, data: replies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: replies[0] });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(app.elements.get('translation-file').disabled, false);
   assert.equal(plain.direction, 'mixed');
@@ -1760,13 +1774,14 @@ test('UI ignores design-context-changed while mutating and falls back to recover
   assert.equal(applyReplies.length, 1);
 
   // Mid-mutation context-changed notifications are ignored while busy.
-  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'navigation' } });
-  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'contentsave' } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { type: 'design-context-changed', reason: 'navigation' } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { type: 'design-context-changed', reason: 'contentsave' } });
   assert.equal(app.recoveryRequests.length, countBefore);
 
   // A null direction snapshot (context drifted during async mutation) triggers a resync scan.
   app.events.message({
     source: app.parent,
+    origin: app.parentOrigin,
     data: { ...applyReplies[0], scopeDirection: null, pageId: null }
   });
   await new Promise(resolve => setImmediate(resolve));
@@ -1781,7 +1796,7 @@ test('UI ignores design-context-changed while mutating and falls back to recover
     arrayBuffer: () => new Promise(resolve => { finishImport = resolve; })
   });
   await new Promise(resolve => setImmediate(resolve));
-  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'navigation' } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { type: 'design-context-changed', reason: 'navigation' } });
   assert.equal(app.recoveryRequests.length, countBeforeImport);
   finishImport(new TextEncoder().encode('{"FR":{"title":"Bonjour"}}').buffer);
   await pendingImport;
@@ -1804,7 +1819,7 @@ test('rapid contentsave and pagechange bursts are coalesced without interrupting
   });
   // Complete initial load recovery check.
   assert.equal(recoveryReplies.length, 1);
-  app.events.message({ source: app.parent, data: recoveryReplies[0] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: recoveryReplies[0] });
   const target = app.elements.get('target-direction');
   const button = app.elements.get('switch-direction');
   const directionStatus = app.elements.get('direction-status');
@@ -1832,12 +1847,12 @@ test('rapid contentsave and pagechange bursts are coalesced without interrupting
   assert.equal(directionStatus.textContent, 'Unknown direction.', 'must not flash Checking direction…');
 
   // Additional background notifications arriving while a recovery check is in flight coalesce into one follow-up.
-  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'contentsave' } });
-  app.events.message({ source: app.parent, data: { type: 'design-context-changed', reason: 'contentsave' } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { type: 'design-context-changed', reason: 'contentsave' } });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: { type: 'design-context-changed', reason: 'contentsave' } });
   assert.equal(app.recoveryRequests.length, countBeforeSave + 1);
-  app.events.message({ source: app.parent, data: recoveryReplies[1] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: recoveryReplies[1] });
   assert.equal(app.recoveryRequests.length, countBeforeSave + 2);
-  app.events.message({ source: app.parent, data: recoveryReplies[2] });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: recoveryReplies[2] });
   assert.equal(target.value, 'rtl');
   assert.equal(button.disabled, false);
 
@@ -1849,7 +1864,7 @@ test('rapid contentsave and pagechange bursts are coalesced without interrupting
   assert.equal(app.recoveryRequests.length, countBeforeNav + 1);
   assert.equal(directionStatus.textContent, 'Unknown direction.');
   assert.equal(button.disabled, false);
-  app.events.message({ source: app.parent, data: recoveryReplies.at(-1) });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: recoveryReplies.at(-1) });
   assert.equal(directionStatus.textContent, 'Direction: RTL');
   assert.equal(button.textContent, 'Switch to LTR');
 
@@ -1863,7 +1878,7 @@ test('rapid contentsave and pagechange bursts are coalesced without interrupting
   timers.advance(60);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(app.recoveryRequests.length, countBeforeNav + 2);
-  app.events.message({ source: app.parent, data: recoveryReplies.at(-1) });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: recoveryReplies.at(-1) });
   assert.equal(directionStatus.textContent, 'Direction: LTR');
   assert.equal(button.textContent, 'Switch to RTL');
 });
@@ -1895,6 +1910,7 @@ test('importing after a failed startup load rejects cleanly without half-loaded 
   const noFileId = await ui(undefined, { holdReplies: replies });
   noFileId.events.message({
     source: noFileId.parent,
+    origin: noFileId.parentOrigin,
     data: { type: 'saved-import-result', requestId: replies[0].requestId, action: 'load', ok: false,
       error: 'Open the intended design file and reopen the plugin.' }
   });
@@ -2103,6 +2119,7 @@ test('realistic mock focus ignores disabled or hidden controls and full Restore 
   assert.equal(replies.length, 1);
   fallbackApp.events.message({
     source: fallbackApp.parent,
+    origin: fallbackApp.parentOrigin,
     data: { ...replies[0], restoreAvailable: false, scopeDirection: 'unknown', pageId: dir.page.id }
   });
   assert.equal(fbRestore.disabled, true);
@@ -2125,7 +2142,7 @@ test('realistic mock focus ignores disabled or hidden controls and full Restore 
     holdRecoveryReplies: recoveryReplies
   });
   // Deliver startup recovery so direction switch is enabled.
-  scopeFallbackApp.events.message({ source: scopeFallbackApp.parent, data: recoveryReplies.shift() });
+  scopeFallbackApp.events.message({ source: scopeFallbackApp.parent, origin: scopeFallbackApp.parentOrigin, data: recoveryReplies.shift() });
   scopeFallbackApp.elements.get('switch-direction').listeners.click();
   await new Promise(resolve => setImmediate(resolve));
   const sfRestore = scopeFallbackApp.elements.get('restore');
@@ -2134,6 +2151,7 @@ test('realistic mock focus ignores disabled or hidden controls and full Restore 
   assert.equal(scopeReplies.length, 1);
   scopeFallbackApp.events.message({
     source: scopeFallbackApp.parent,
+    origin: scopeFallbackApp.parentOrigin,
     data: { ...scopeReplies[0], restoreAvailable: false, scopeDirection: null, pageId: null }
   });
   assert.equal(sfRestore.disabled, true);
@@ -2202,6 +2220,7 @@ test('shipped plugin/ui.js runs in strict mode without leaking top-level globals
     document: { activeElement: null, getElementById: id => elements.get(id) },
     parent,
     window: { parent, addEventListener() {} },
+    URL,
     Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
     TextEncoder,
     TextDecoder
@@ -2228,6 +2247,7 @@ test('shipped plugin/ui.js runs in strict mode without leaking top-level globals
     document: { activeElement: null, getElementById: id => elements.get(id) },
     parent,
     window: { parent, addEventListener() {} },
+    URL,
     Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
     TextEncoder,
     TextDecoder
@@ -2329,7 +2349,7 @@ test('busy checks use isBusy() consistently and block handlers during pending co
   const firstImport = importFile(app, '{"EN":{"title":"Hello"},"ES":{"title":"Hola"}}');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(contextReplies.length, 1);
-  app.events.message({ source: app.parent, data: contextReplies.shift() });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: contextReplies.shift() });
   await firstImport;
   app.elements.get('language').value = 'EN';
   app.elements.get('language').listeners.change();
@@ -2364,7 +2384,7 @@ test('busy checks use isBusy() consistently and block handlers during pending co
   assert.equal(app.recoveryRequests.length, recoveryBefore);
 
   // Release the held context reply so the second import completes cleanly.
-  app.events.message({ source: app.parent, data: contextReplies.shift() });
+  app.events.message({ source: app.parent, origin: app.parentOrigin, data: contextReplies.shift() });
   await secondImport;
   assert.deepEqual(app.elements.get('language').children.map(option => option.value), ['', 'FR']);
 });
@@ -2510,9 +2530,251 @@ test('UI reports skipped main-component text layers on Apply and direction switc
   held.elements.get('language').listeners.change();
   const malformed = { ...replies[0] };
   delete malformed.mainComponentSkipped;
-  held.events.message({ source: held.parent, data: malformed });
+  held.events.message({ source: held.parent, origin: held.parentOrigin, data: malformed });
   assert.equal(held.elements.get('status').textContent,
     'Invalid localization result. Check the design before retrying.');
   assert.equal(held.elements.get('status').classList.contains('error'), true);
   assert.equal(held.elements.get('language').disabled, false);
+});
+
+test('standalone top-level execution is rejected with a clear status and never posts to self', async () => {
+  const app = await ui(undefined, { standalone: true });
+  assert.equal(app.window.parent, app.window);
+  assert.equal(app.postedMessages.length, 0);
+  assert.match(app.elements.get('status').textContent, /Open this plugin inside Penpot/i);
+  assert.equal(app.elements.get('status').classList.contains('error'), true);
+  assert.doesNotMatch(app.elements.get('remember-status').textContent, /Loading/);
+  assert.equal(app.elements.get('direction-status').textContent, 'Direction is unavailable.');
+  for (const id of ['translation-file', 'choose-file', 'language', 'scope', 'apply',
+    'restore', 'forget', 'switch-direction', 'target-direction']) {
+    assert.equal(app.elements.get(id).disabled, true, `${id} should be disabled standalone`);
+  }
+
+  // Attempting to trigger handlers or deliver messages in standalone mode does nothing.
+  app.elements.get('choose-file').listeners.click();
+  assert.equal(app.elements.get('translation-file').clicks, 0);
+  app.elements.get('scope').listeners.change();
+  await importFile(app, '{"EN":{"title":"Secret"}}');
+  app.events.message({
+    source: app.window,
+    origin: 'https://design.penpot.app',
+    data: { type: 'saved-import-result', requestId: 1, action: 'load', ok: true, fileId: 'file-a', record: null }
+  });
+  assert.equal(app.postedMessages.length, 0);
+  assert.equal(app.elements.get('translation-file').disabled, true);
+});
+
+test('UI pins valid parentOrigin from first accepted reply and targets all subsequent postMessage calls to it', async () => {
+  for (const allowedOrigin of [
+    'https://design.penpot.app',
+    'https://penpot.internal.example:8443',
+    'http://localhost:3449',
+    'http://127.0.0.1:3449',
+    'http://[::1]:3449'
+  ]) {
+    const layer = { id: 'layer-1', name: 'i18n.title', characters: 'Original', direction: 'ltr', align: 'left' };
+    const app = await ui(undefined, {
+      parentOrigin: allowedOrigin,
+      currentPage: { id: 'page-1', findShapes: () => [layer] }
+    });
+    await importFile(app, '{"EN":{"title":"Hello"},"AR":{"title":"مرحبا"}}');
+    app.elements.get('language').value = 'EN';
+    app.elements.get('language').listeners.change();
+    await new Promise(resolve => setImmediate(resolve));
+    app.elements.get('switch-direction').listeners.click();
+    await new Promise(resolve => setImmediate(resolve));
+    app.elements.get('restore').listeners.click();
+    await new Promise(resolve => setImmediate(resolve));
+    app.elements.get('forget').listeners.click();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.ok(app.postedMessages.length >= 6);
+    assert.equal(app.postedMessages[0].message.type, 'saved-import-request');
+    assert.equal(app.postedMessages[0].message.action, 'load');
+    assert.equal(app.postedMessages[0].targetOrigin, '*');
+
+    const postBootstrap = app.postedMessages.slice(1);
+    const seenTypes = new Set(postBootstrap.map(entry => `${entry.message.type}:${entry.message.action || ''}`));
+    assert.ok(seenTypes.has('recovery-status-request:'), `${allowedOrigin}: expected recovery-status-request`);
+    assert.ok(seenTypes.has('design-context-request:'), `${allowedOrigin}: expected design-context-request`);
+    assert.ok(seenTypes.has('saved-import-request:save'), `${allowedOrigin}: expected saved-import-request save`);
+    assert.ok(seenTypes.has('apply-language:'), `${allowedOrigin}: expected apply-language`);
+    assert.ok(seenTypes.has('switch-direction:'), `${allowedOrigin}: expected switch-direction`);
+    assert.ok(seenTypes.has('restore-localization:'), `${allowedOrigin}: expected restore-localization`);
+    assert.ok(seenTypes.has('saved-import-request:forget'), `${allowedOrigin}: expected saved-import-request forget`);
+    for (const entry of postBootstrap) {
+      assert.equal(entry.targetOrigin, allowedOrigin,
+        `${entry.message.type} (${entry.message.action || ''}) must target pinned ${allowedOrigin}`);
+    }
+  }
+});
+
+test('opaque, invalid, and non-canonical event.origin replies are rejected before pinning parentOrigin', async () => {
+  const replies = [];
+  const app = await ui(undefined, { holdReplies: replies });
+  assert.equal(replies.length, 1);
+  assert.equal(app.postedMessages.length, 1);
+  assert.equal(app.postedMessages[0].targetOrigin, '*');
+
+  const invalidOrigins = [
+    'null',
+    '',
+    undefined,
+    null,
+    '*',
+    'http://evil.example',
+    'http://design.penpot.app',
+    'http://localhost.evil.example',
+    'http://127.0.0.1.evil.example',
+    'http://0.0.0.0:3449',
+    'file://',
+    'file:///Users/test/index.html',
+    'javascript:alert(1)',
+    'data:text/html,hi',
+    'https://design.penpot.app/',
+    'https://design.penpot.app/path',
+    'https://user:pass@design.penpot.app',
+    'https://design.penpot.app:443',
+    'https://DESIGN.PENPOT.APP',
+    ' https://design.penpot.app '
+  ];
+  for (const origin of invalidOrigins) {
+    app.events.message({ source: app.parent, origin, data: replies[0] });
+  }
+  // Unsolicited or mismatched-requestId replies from a valid origin must not pin parentOrigin either.
+  app.events.message({
+    source: app.parent,
+    origin: 'https://other.example',
+    data: { type: 'design-context-changed', reason: 'navigation' }
+  });
+  app.events.message({
+    source: app.parent,
+    origin: 'https://other.example',
+    data: { ...replies[0], requestId: 999 }
+  });
+  app.events.message({
+    source: app.parent,
+    origin: 'https://other.example',
+    data: { ...replies[0], action: 'save' }
+  });
+
+  assert.equal(app.elements.get('translation-file').disabled, true);
+  assert.equal(app.postedMessages.length, 1, 'no follow-up requests should be sent before valid origin pins');
+
+  // Once the real Penpot origin replies, it pins and controls unlock.
+  app.events.message({ source: app.parent, origin: 'https://design.penpot.app', data: replies[0] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.elements.get('translation-file').disabled, false);
+  assert.equal(app.postedMessages[1].message.type, 'recovery-status-request');
+  assert.equal(app.postedMessages[1].targetOrigin, 'https://design.penpot.app');
+});
+
+test('messages with mismatched or opaque event.origin are ignored after parentOrigin is pinned', async () => {
+  const applyReplies = [];
+  const contextReplies = [];
+  const restoreReplies = [];
+  const storageReplies = [];
+  const layer = { id: 'layer-1', name: 'i18n.title', characters: 'Original', direction: 'ltr', align: 'left' };
+  const app = await ui(undefined, {
+    currentPage: { id: 'page-1', findShapes: () => [layer] },
+    holdContextReplies: contextReplies,
+    holdApplyReplies: applyReplies,
+    holdRestoreReplies: restoreReplies,
+    holdReplies: storageReplies
+  });
+
+  // Pin to https://design.penpot.app via initial load reply.
+  app.events.message({ source: app.parent, origin: 'https://design.penpot.app', data: storageReplies.shift() });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Foreign/mismatched design-context-changed is ignored.
+  const recoveryBefore = app.recoveryRequests.length;
+  for (const badOrigin of ['https://evil.example', 'null', '', undefined, 'http://localhost:3449']) {
+    app.events.message({
+      source: app.parent,
+      origin: badOrigin,
+      data: { type: 'design-context-changed', reason: 'navigation' }
+    });
+  }
+  assert.equal(app.recoveryRequests.length, recoveryBefore);
+
+  // Import: design-context-result from wrong origin is ignored; matching origin completes import.
+  const pendingImport = importFile(app, '{"EN":{"title":"Hello"}}');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(contextReplies.length, 1);
+  app.events.message({ source: app.parent, origin: 'https://evil.example', data: contextReplies[0] });
+  app.events.message({ source: app.parent, origin: 'null', data: contextReplies[0] });
+  assert.equal(app.storageRequests.length, 1, 'save must not run before pinned origin answers context request');
+  app.events.message({ source: app.parent, origin: 'https://design.penpot.app', data: contextReplies.shift() });
+  await pendingImport;
+
+  // Save reply from wrong origin is ignored; matching origin completes save.
+  assert.equal(storageReplies.length, 1);
+  app.events.message({ source: app.parent, origin: 'https://evil.example', data: { ...storageReplies[0], ok: false } });
+  assert.match(app.elements.get('remember-status').textContent, /Saving/);
+  app.events.message({ source: app.parent, origin: 'https://design.penpot.app', data: storageReplies.shift() });
+  assert.match(app.elements.get('remember-status').textContent, /Saved for this design/);
+
+  // Apply reply from wrong origin is ignored; matching origin completes apply.
+  app.elements.get('language').value = 'EN';
+  app.elements.get('language').listeners.change();
+  storageReplies.shift(); // save reply for language selection
+  assert.equal(applyReplies.length, 1);
+  app.events.message({ source: app.parent, origin: 'https://evil.example', data: applyReplies[0] });
+  app.events.message({ source: app.parent, origin: 'null', data: applyReplies[0] });
+  assert.equal(app.elements.get('language').disabled, true);
+  app.events.message({ source: app.parent, origin: 'https://design.penpot.app', data: applyReplies.shift() });
+  assert.equal(app.elements.get('language').disabled, false);
+
+  // Restore reply from wrong origin is ignored; matching origin completes restore.
+  app.elements.get('restore').listeners.click();
+  assert.equal(restoreReplies.length, 1);
+  app.events.message({ source: app.parent, origin: 'https://evil.example', data: restoreReplies[0] });
+  assert.equal(app.elements.get('restore').disabled, true);
+  app.events.message({ source: app.parent, origin: 'https://design.penpot.app', data: restoreReplies.shift() });
+  assert.equal(app.elements.get('scope').disabled, false);
+
+  // Every post-bootstrap postMessage targeted the pinned origin only.
+  for (const entry of app.postedMessages.slice(1)) {
+    assert.equal(entry.targetOrigin, 'https://design.penpot.app');
+  }
+});
+
+test('failed storage load with valid fileId still pins parentOrigin; missing fileId pins nothing', async () => {
+  const brokenStorage = {
+    getItem() { throw new Error('Storage denied'); },
+    setItem() { throw new Error('Storage denied'); },
+    removeItem() { throw new Error('Storage denied'); }
+  };
+  const app = await ui(undefined, { localStorage: brokenStorage });
+  await importFile(app, '{"EN":{"title":"Hello"}}');
+  app.elements.get('language').value = 'EN';
+  app.elements.get('language').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.postedMessages[0].targetOrigin, '*');
+  for (const entry of app.postedMessages.slice(1)) {
+    assert.equal(entry.targetOrigin, 'https://design.penpot.app');
+  }
+
+  // Without a valid fileId on startup load, parentOrigin is not pinned and no later messages are sent.
+  const replies = [];
+  const noFile = await ui(undefined, { holdReplies: replies });
+  noFile.events.message({
+    source: noFile.parent,
+    origin: 'https://design.penpot.app',
+    data: { type: 'saved-import-result', requestId: replies[0].requestId, action: 'load', ok: false, fileId: null }
+  });
+  await importFile(noFile, '{"EN":{"title":"Hello"}}');
+  assert.equal(noFile.postedMessages.length, 1);
+});
+
+test('HTML defines a restrictive document CSP and no-referrer policy without ineffective meta frame-ancestors', () => {
+  const csp = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)">/)?.[1];
+  assert.ok(csp, 'Expected document Content-Security-Policy meta tag');
+  assert.match(csp, /\bdefault-src 'none'/);
+  assert.match(csp, /\bscript-src 'self'/);
+  assert.match(csp, /\bbase-uri 'none'/);
+  assert.doesNotMatch(csp, /\bframe-ancestors\b/,
+    'frame-ancestors is ignored in <meta> and must be configured as an HTTP header');
+  assert.match(html, /<meta\s+name="referrer"\s+content="no-referrer">/);
 });
