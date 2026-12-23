@@ -99,6 +99,9 @@ test('manifest uses v2 and existing runtime entry; UI targets the shipped HTML',
   const manifest = JSON.parse(readFileSync(path.join(root, 'manifest.json')));
   assert.equal(manifest.version, 2);
   assert.equal(manifest.code, 'plugin.js');
+  assert.match(manifest.description, /local JSON/i);
+  assert.match(manifest.description, /LTR\/RTL/);
+  assert.doesNotMatch(manifest.description, /Spanish|French|Chinese/);
   assert.deepEqual(manifest.permissions, ['content:read', 'content:write', 'allow:localstorage']);
   assert.equal(runtime().opened[0][1], 'index.html');
 });
@@ -2340,8 +2343,12 @@ test('shipped plugin/plugin.js runs in strict mode without leaking top-level glo
   vm.runInNewContext(code, initialGlobals);
   assert.deepEqual(Object.getOwnPropertyNames(initialGlobals).sort(), expectedKeys);
   assert.equal(initialGlobals.sameRecord, undefined);
+  assert.equal(initialGlobals.TRANSLATION_LIMITS, undefined);
   assert.equal(initialGlobals.translationValidation, undefined);
   assert.equal(initialGlobals.rtlMetadata, undefined);
+  assert.equal(initialGlobals.createDirection, undefined);
+  assert.equal(initialGlobals.createLayoutMirror, undefined);
+  assert.equal(initialGlobals.createRecovery, undefined);
   assert.equal(initialGlobals.PluginError, undefined);
   assert.equal(initialGlobals.recoveryJournal, undefined);
 

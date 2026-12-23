@@ -15,7 +15,18 @@
   const directionChoice = document.getElementById("direction-choice");
   const directionSelect = document.getElementById("target-direction");
   const directionButton = document.getElementById("switch-direction");
-  const MAX_BYTES = 1024 * 1024;
+  // Keep aligned with src/translation-validation.js and README.md#translation-json.
+  const TRANSLATION_LIMITS = {
+    maxBytes: 1024 * 1024,
+    maxLanguages: 64,
+    maxLanguageLength: 35,
+    languageCodePattern: /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/,
+    maxEntries: 10000,
+    maxKeyLength: 200,
+    maxValueLength: 20000,
+    maxSavedNameLength: 1024
+  };
+  const MAX_BYTES = TRANSLATION_LIMITS.maxBytes;
   const MAX_ERROR_TOKEN_LENGTH = 40;
   const textEncoder = new TextEncoder();
   const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -161,10 +172,13 @@
       throw new Error("Expected a JSON object of language maps.");
     }
     const languages = Object.keys(data);
-    if (!languages.length || languages.length > 64) throw new Error("Use 1–64 languages.");
+    if (!languages.length || languages.length > TRANSLATION_LIMITS.maxLanguages) {
+      throw new Error("Use 1–64 languages.");
+    }
     let entries = 0;
     for (const language of languages) {
-      if (language.length > 35 || !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(language)) {
+      if (language.length > TRANSLATION_LIMITS.maxLanguageLength
+          || !TRANSLATION_LIMITS.languageCodePattern.test(language)) {
         throw new Error(`Invalid language code: ${formatErrorToken(language)}. Use codes such as EN, de, or zh-Hans.`);
       }
       const strings = data[language];
@@ -173,12 +187,14 @@
       }
       const keys = Object.keys(strings);
       entries += keys.length;
-      if (entries > 10000) throw new Error("Use at most 10,000 translation entries in total.");
+      if (entries > TRANSLATION_LIMITS.maxEntries) {
+        throw new Error("Use at most 10,000 translation entries in total.");
+      }
       for (const key of keys) {
-        if (!key.trim() || key !== key.trim() || key.length > 200) {
+        if (!key.trim() || key !== key.trim() || key.length > TRANSLATION_LIMITS.maxKeyLength) {
           throw new Error(`${formatErrorToken(language)}: keys must be nonblank, unpadded, and at most 200 characters.`);
         }
-        if (typeof strings[key] !== "string" || strings[key].length > 20000) {
+        if (typeof strings[key] !== "string" || strings[key].length > TRANSLATION_LIMITS.maxValueLength) {
           throw new Error(`${formatErrorToken(language)}.${formatErrorToken(key)} must be a string of at most 20,000 characters.`);
         }
       }
@@ -303,7 +319,7 @@
   }
 
   function useDictionary(text, name, language = "", parsedData = null) {
-    if (typeof name !== "string" || !name.length || name.length > 1024) {
+    if (typeof name !== "string" || !name.length || name.length > TRANSLATION_LIMITS.maxSavedNameLength) {
       throw new Error("Invalid saved filename.");
     }
     const data = parsedData ?? parseDictionary(text);
@@ -397,7 +413,8 @@
           const record = result.record;
           if (!record || typeof record !== "object" || Array.isArray(record)
               || Object.keys(record).length !== 4 || record.version !== 1
-              || typeof record.language !== "string" || record.language.length > 35) {
+              || typeof record.language !== "string"
+              || record.language.length > TRANSLATION_LIMITS.maxLanguageLength) {
             throw new Error("Invalid saved file. Import a JSON file or forget the saved copy.");
           }
           // Validate every saved field before replacing the active import.

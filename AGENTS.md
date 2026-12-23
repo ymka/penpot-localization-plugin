@@ -19,7 +19,7 @@ Name new branches `feat/<name>` for features, `fix/<name>` for bug fixes, and `c
 
 ## Build and test commands
 
-Requires Node.js 22+ (tests only) and Python 3.9+ (build script and dev server; CI uses Node 22 and Python 3.14). No package installation is needed.
+Requires Node.js 22+ (tests only) and Python 3.14+ (build script and dev server; CI uses Node 22 and Python 3.14). No package installation is needed.
 
 ```sh
 python3 scripts/build_plugin.py                              # Regenerate plugin/plugin.js from src/
@@ -35,7 +35,7 @@ Always edit adapter code in `src/`, regenerate `plugin/plugin.js` with `python3 
 - **Zero runtime dependencies or user build step:** Keep `plugin/` runnable directly as static JavaScript/HTML/CSS. Python is a local development server and tooling layer, not a plugin backend. Add dependencies or new infrastructure only for a demonstrated, documented need.
 - **Classic-script concatenation in `src/`:** `scripts/build_plugin.py` concatenates `SOURCES` in fixed order into `plugin/plugin.js` as a single strict-mode IIFE classic script for Penpot's `compartment.evaluate` sandbox. Do not use ES `import`/`export` in `src/`; encapsulate internal helpers inside IIFEs or factories (as in `createTranslationValidation` and `createRtlMetadata`) to avoid top-level scope collisions, and register any new `src/` file in `SOURCES` in [scripts/build_plugin.py](scripts/build_plugin.py).
 - **Runtime JS target vs. Node tests:** Keep `src/` and `plugin/ui.js` within standard Penpot sandbox / browser JavaScript without Node-only globals or APIs. Restrict Node APIs to `tests/`.
-- **Strict layer boundaries:** Keep all Penpot API access inside `src/plugin.js`, DOM/file reading in `plugin/ui.js`, and pure validation/planning logic in helpers such as `src/translation-validation.js` and `src/rtl-metadata.js`. Pass only plain data across the UI/plugin bridge and keep host proxies out of messages and restore journals.
+- **Strict layer boundaries:** Keep global Penpot host API access (`penpot.*`) inside `src/plugin.js`, DOM/file reading in `plugin/ui.js`, and cohesive helper/validation modules in `src/` (such as `src/translation-validation.js`, `src/rtl-metadata.js`, `src/direction.js`, `src/layout-mirror.js`, and `src/recovery.js`). Pass only plain data across the UI/plugin bridge and keep host proxies out of messages and restore journals.
 - **Synchronize runtime asset wiring:** When adding or renaming runtime files, update `plugin/manifest.json`, `plugin/index.html`, `ASSETS` in `server.py`, `tests/test_server.py`, `tests/ui.test.cjs` subpath checks, and hosting docs together. Verify relative loading under a static subpath, and limit manifest permissions to required capabilities.
 - **JavaScript style:** Follow surrounding style: two spaces, semicolons, `const` by default, descriptive `camelCase` names, and strict comparisons.
 - **Validate every trust boundary:** UI checks do not replace adapter-side checks. Enforce the [README](README.md#translation-json) input limits. Use own-property lookups (`Object.prototype.hasOwnProperty.call` / `Object.hasOwn`) and treat `__proto__` and `toString` as literal data; never merge imported objects into configuration or prototypes.
@@ -47,7 +47,7 @@ Always edit adapter code in `src/`, regenerate `plugin/plugin.js` with `python3 
 ## Python server standards
 
 - Follow [PEP 8](https://peps.python.org/pep-0008/): four-space indentation, grouped imports, `snake_case` functions/variables, `PascalCase` classes, and uppercase constants. Use type hints and docstrings where they clarify contracts; avoid unrelated formatting churn.
-- Use standard-library tooling and APIs compatible with Python 3.9+. Update README, CONTRIBUTING, and CI together when changing supported versions.
+- Use standard-library tooling and APIs compatible with Python 3.14+. Update README, CONTRIBUTING, and CI together when changing supported versions.
 - Keep imports free of server startup, startup behind `if __name__ == "__main__":`, paths independent of the shell directory, and cleanup explicit through context managers. Catch expected errors at useful boundaries while preserving unexpected failures for diagnosis.
 - Preserve loopback binding, explicit public-asset serving, symlink refusal, and denial of private paths and listings. CORS is not access control. Keep request state local because the server is threaded; this server is for development only.
 

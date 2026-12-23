@@ -1,20 +1,12 @@
 /*
  * Penpot-side plugin entry point.
- * Only this script accesses the Penpot API.
+ * Only this script accesses the global Penpot host API.
  * Text layers to localize must be named i18n.<translation-key>.
  */
 
 penpot.ui.open("Penpot Localization", "index.html", { width: 360, height: 700 });
 
 const STORAGE_PREFIX = "localization.saved-import.v1:";
-const RTL_METADATA_KEY = "localization.rtl.v1";
-const PAGE_DIRECTION_KEY = "localization.page-direction.v1";
-const RTL_BASE_LANGUAGES = new Set([
-  "ar", "ckb", "dv", "fa", "he", "ps", "sd", "ug", "ur", "yi"
-]);
-const RTL_SCRIPT_SUBTAGS = new Set([
-  "adlm", "arab", "hebr", "mand", "nkoo", "rohg", "syrc", "thaa"
-]);
 const MIXED_TEXT_STYLE_PROPERTIES = [
   "fontId",
   "fontFamily",
@@ -30,70 +22,13 @@ const MIXED_TEXT_STYLE_PROPERTIES = [
   "align",
   "fills"
 ];
-const LAYOUT_FAILURE_REASONS = [
-  "alignment", "constraints", "flexDirection", "margins",
-  "metadata", "padding", "position", "target"
-];
 const CONTENT_SAVE_DEBOUNCE_MS = 250;
 const NAVIGATION_COALESCE_MS = 100;
+
 class PluginError extends Error {
   constructor(message) {
     super(message);
     this.name = "PluginError";
-  }
-}
-
-const translationValidation = createTranslationValidation(PluginError);
-const rtlMetadata = createRtlMetadata(isValidId);
-const recoveryJournal = new Map();
-let mutationPending = false;
-let navigationRefreshQueued = false;
-let navigationTrailingPending = false;
-let navigationCooldownTimer = null;
-let contentSaveTimer = null;
-
-function oppositeDirection(direction) {
-  return direction === "rtl" ? "ltr" : "rtl";
-}
-
-function isRtlLanguage(language) {
-  const subtags = language.toLowerCase().split("-");
-  let index = 1;
-  if (subtags[0].length <= 3) {
-    // Up to three optional 3-letter BCP-47 extlang subtags may precede a script subtag.
-    while (index < subtags.length && index <= 3 && /^[a-z]{3}$/.test(subtags[index])) {
-      index += 1;
-    }
-  }
-  const script = index < subtags.length && /^[a-z]{4}$/.test(subtags[index]) ? subtags[index] : null;
-  if (script) return RTL_SCRIPT_SUBTAGS.has(script);
-  return RTL_BASE_LANGUAGES.has(subtags[0]);
-}
-
-function readRtlMetadata(shape) {
-  if (!shape || typeof shape.getPluginData !== "function") return null;
-  return rtlMetadata.decode(shape.getPluginData(RTL_METADATA_KEY));
-}
-
-function inspectRtlMetadata(shape) {
-  try {
-    return { metadata: readRtlMetadata(shape), invalid: false };
-  } catch (error) {
-    return { metadata: null, invalid: true };
-  }
-}
-
-function writeRtlMetadata(shape, section, value) {
-  if (!shape || typeof shape.getPluginData !== "function"
-      || typeof shape.setPluginData !== "function") {
-    throw new Error("RTL metadata is unavailable.");
-  }
-  rtlMetadata.validateSection(value, section);
-  const current = readRtlMetadata(shape) || { version: 1 };
-  current[section] = value;
-  shape.setPluginData(RTL_METADATA_KEY, JSON.stringify(current));
-  if (!sameRecord(readRtlMetadata(shape)?.[section], value)) {
-    throw new Error("RTL metadata readback failed.");
   }
 }
 
@@ -104,6 +39,35 @@ function hasMixedTextStyle(layer) {
 function isValidId(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 200;
 }
+
+function allPageShapes(page) {
+  const shapes = page.findShapes();
+  if (!Array.isArray(shapes)) throw new Error("Invalid shape result.");
+  return shapes;
+}
+
+function recordPageFailure(result, pageId) {
+  if (result.failedPageIds.has(pageId)) return;
+  result.failedPageIds.add(pageId);
+  result.failedPages += 1;
+}
+
+const translationValidation = createTranslationValidation(PluginError);
+const rtlMetadata = createRtlMetadata(isValidId);
+const direction = createDirection({ isValidId, rtlMetadata, allPageShapes });
+const layoutMirror = createLayoutMirror({
+  isValidId, rtlMetadata, direction, allPageShapes, recordPageFailure
+});
+const recovery = createRecovery({
+  rtlMetadata, direction, layoutMirror, allPageShapes,
+  hasMixedTextStyle, recordPageFailure, executeMutation
+});
+
+let mutationPending = false;
+let navigationRefreshQueued = false;
+let navigationTrailingPending = false;
+let navigationCooldownTimer = null;
+let contentSaveTimer = null;
 
 function handleSavedImport(message) {
   if (!Number.isSafeInteger(message.requestId) || message.requestId < 1
@@ -216,329 +180,16 @@ function activeContextStillMatches(context) {
     && (context.scope !== "file" || penpot.currentFile.pages.length === context.pages.length);
 }
 
-function getFileJournal(fileId, create = false) {
-  let fileJournal = recoveryJournal.get(fileId);
-  if (!fileJournal && create) {
-    fileJournal = new Map();
-    recoveryJournal.set(fileId, fileJournal);
-  }
-  return fileJournal || null;
-}
-
-function getPageJournal(fileId, pageId, create = false) {
-  const fileJournal = getFileJournal(fileId, create);
-  if (!fileJournal) return null;
-  let pageJournal = fileJournal.get(pageId);
-  if (!pageJournal && create) {
-    pageJournal = new Map();
-    fileJournal.set(pageId, pageJournal);
-  }
-  return pageJournal || null;
-}
-
-function hasRecovery(fileId) {
-  const fileJournal = getFileJournal(fileId);
-  if (!fileJournal) return false;
-  return [...fileJournal.values()].some(pageJournal => pageJournal.size > 0);
-}
-
-function recordRecovery(operation, actualText) {
-  const pageJournal = getPageJournal(operation.fileId, operation.pageId, true);
-  const previous = pageJournal.get(operation.shapeId);
-  pageJournal.set(operation.shapeId, {
-    originalText: previous && previous.lastWrittenText === operation.before
-      ? previous.originalText : operation.before,
-    lastWrittenText: actualText
-  });
-}
-
-function removeRecovery(fileId, pageId, shapeId) {
-  const fileJournal = getFileJournal(fileId);
-  const pageJournal = fileJournal && fileJournal.get(pageId);
-  if (!pageJournal) return;
-  pageJournal.delete(shapeId);
-  if (!pageJournal.size) fileJournal.delete(pageId);
-  if (!fileJournal.size) recoveryJournal.delete(fileId);
-}
-
-function textStyleValues(layer) {
-  if (![null, "ltr", "rtl"].includes(layer.direction)
-      || ![null, "left", "right", "center", "justify"].includes(layer.align)) {
-    throw new Error("Unsupported text direction or alignment.");
-  }
-  return { direction: layer.direction, align: layer.align };
-}
-
-function rtlTextStyle(values, explicit = false) {
-  return { direction: "rtl", align: explicit && values.direction === "rtl"
-    ? values.align : swapHorizontal(values.align) };
-}
-
-function addLayoutCandidate(candidates, shape, current, rtlTarget) {
-  if (!isValidId(shape && shape.id)) return;
-  let candidate = candidates.get(shape.id);
-  if (!candidate) {
-    candidate = { shape, current: {}, rtlTarget: {} };
-    candidates.set(shape.id, candidate);
-  }
-  Object.assign(candidate.current, current);
-  Object.assign(candidate.rtlTarget, rtlTarget);
-}
-
-function addManagedLayoutValue(current, rtlTarget, field, before, after) {
-  if (!rtlMetadata.validManagedValue(field, before) || !rtlMetadata.validManagedValue(field, after)) {
-    return false;
-  }
-  current[field] = before;
-  rtlTarget[field] = after;
-  return true;
-}
-
-function recordLayoutSkip(result, type) {
-  result.layoutSkipped += 1;
-  if (type === "subtree") result.layoutSubtreesSkipped += 1;
-  else result.layoutUnsupported += 1;
-}
-
-function recordPageFailure(result, pageId) {
-  if (result.failedPageIds.has(pageId)) return;
-  result.failedPageIds.add(pageId);
-  result.failedPages += 1;
-}
-
-function layoutFailureReason(field) {
-  if (["flexAlignItems", "alignSelf"].includes(field)) return "alignment";
-  if (field === "constraintsHorizontal") return "constraints";
-  if (field === "flexDir") return "flexDirection";
-  if (["leftMargin", "rightMargin"].includes(field)) return "margins";
-  if (["flexLeftPadding", "flexRightPadding"].includes(field)) return "padding";
-  if (field === "x" || field === "parentOffsetX") return "position";
-  if (field === "metadata") return "metadata";
-  return "target";
-}
-
-function recordManagedFailure(plan, kind, field) {
-  plan.failed += 1;
-  if (kind === "style") {
-    plan.styleFailed += 1;
-    return;
-  }
-  plan.layoutFailed += 1;
-  plan.layoutFailureReasons[layoutFailureReason(field)] += 1;
-}
-
-function isComponentManaged(shape) {
-  return typeof shape.isComponentInstance === "function" && shape.isComponentInstance();
-}
-
-function collectMirroredLayout(shape, candidates, result) {
-  if (!shape || isComponentManaged(shape)) {
-    recordLayoutSkip(result, "subtree");
-    return;
-  }
-  if (shape.grid) {
-    recordLayoutSkip(result, "subtree");
-    return;
-  }
-  addLayoutCandidate(candidates, shape, {}, {});
-  const flex = shape.flex;
-  if (flex) {
-    const current = {};
-    const rtlTarget = {};
-    let unsupported = false;
-    unsupported = !addManagedLayoutValue(current, rtlTarget, "flexDir",
-      flex.dir, swapHorizontal(flex.dir)) || unsupported;
-    const validPadding = rtlMetadata.validManagedValue("flexLeftPadding", flex.leftPadding)
-      && rtlMetadata.validManagedValue("flexRightPadding", flex.rightPadding);
-    if (validPadding) {
-      addManagedLayoutValue(current, rtlTarget, "flexLeftPadding",
-        flex.leftPadding, flex.rightPadding);
-      addManagedLayoutValue(current, rtlTarget, "flexRightPadding",
-        flex.rightPadding, flex.leftPadding);
-    } else {
-      unsupported = true;
-    }
-    if (flex.dir === "column" || flex.dir === "column-reverse") {
-      unsupported = !addManagedLayoutValue(current, rtlTarget, "flexAlignItems",
-        flex.alignItems, swapHorizontal(flex.alignItems)) || unsupported;
-    }
-    if (Object.keys(current).length) {
-      addLayoutCandidate(candidates, shape, current, rtlTarget);
-    }
-    if (unsupported) {
-      recordLayoutSkip(result, "unsupported");
-    }
-  }
-  if (!Array.isArray(shape.children)) return;
-  for (const child of shape.children) {
-    if (!child || isComponentManaged(child)) {
-      recordLayoutSkip(result, "subtree");
-      continue;
-    }
-    if (child.grid) {
-      recordLayoutSkip(result, "subtree");
-      continue;
-    }
-    const current = {};
-    const rtlTarget = {};
-    const layoutChild = child.layoutChild;
-    if (layoutChild && layoutChild.marginType === "multiple") {
-      const validMargins = rtlMetadata.validManagedValue("leftMargin", layoutChild.leftMargin)
-        && rtlMetadata.validManagedValue("rightMargin", layoutChild.rightMargin);
-      if (validMargins) {
-        addManagedLayoutValue(current, rtlTarget, "leftMargin",
-          layoutChild.leftMargin, layoutChild.rightMargin);
-        addManagedLayoutValue(current, rtlTarget, "rightMargin",
-          layoutChild.rightMargin, layoutChild.leftMargin);
-      } else {
-        recordLayoutSkip(result, "unsupported");
-      }
-    }
-    if (layoutChild && flex && (flex.dir === "column" || flex.dir === "column-reverse")) {
-      if (!addManagedLayoutValue(current, rtlTarget, "alignSelf",
-        layoutChild.alignSelf, swapHorizontal(layoutChild.alignSelf))) {
-        recordLayoutSkip(result, "unsupported");
-      }
-    }
-    const reflectPosition = !flex || (layoutChild && layoutChild.absolute === true);
-    if (reflectPosition) {
-      const finiteGeometry = [child.x, child.width, shape.x, shape.width].every(Number.isFinite);
-      const offset = finiteGeometry ? child.x - shape.x : NaN;
-      if (!finiteGeometry
-          || !addManagedLayoutValue(current, rtlTarget, "parentOffsetX", offset,
-            shape.width - offset - child.width)) {
-        recordLayoutSkip(result, "unsupported");
-      } else if (!addManagedLayoutValue(current, rtlTarget, "constraintsHorizontal",
-        child.constraintsHorizontal, swapHorizontal(child.constraintsHorizontal))) {
-        recordLayoutSkip(result, "unsupported");
-      }
-    }
-    if (Object.keys(current).length) {
-      addLayoutCandidate(candidates, child, current, rtlTarget);
-    }
-    collectMirroredLayout(child, candidates, result);
-  }
-}
-
-function allPageShapes(page) {
-  const shapes = page.findShapes();
-  if (!Array.isArray(shapes)) throw new Error("Invalid shape result.");
-  return shapes;
-}
-
-function readPageDirection(page) {
-  if (typeof page.getPluginData !== "function") return "";
-  const value = page.getPluginData(PAGE_DIRECTION_KEY);
-  if (value === null || value === undefined || value === "" || value === "auto") return "";
-  if (!isDirection(value) && (typeof value !== "string" || !/^pending:(ltr|rtl):(ltr|rtl)$/.test(value))) {
-    throw new Error("Invalid saved page direction.");
-  }
-  return value;
-}
-
-function writePageDirection(page, direction) {
-  page.setPluginData(PAGE_DIRECTION_KEY, direction || "auto");
-  if (readPageDirection(page) !== direction) throw new Error("Page direction readback failed.");
-}
-
-function inferDirection(values) {
-  const directions = new Set();
-  for (const value of values) {
-    if (value === null || value === undefined || value === "unknown") continue;
-    directions.add(value);
-  }
-  if (directions.has("mixed") || directions.has("ltr") && directions.has("rtl")) return "mixed";
-  if (directions.size === 1) {
-    const [direction] = directions;
-    if (isDirection(direction)) return direction;
-  }
-  return "unknown";
-}
-
-function inferLayoutDirection(layers, shapes) {
-  const managedDirections = new Set();
-  for (const shape of shapes) {
-    const section = inspectRtlMetadata(shape).metadata?.layout;
-    if (section && section.active !== "baseline") {
-      const baseline = section.baselineDirection || "ltr";
-      managedDirections.add(section.active === "rtl" ? oppositeDirection(baseline) : "mixed");
-    }
-  }
-  if (managedDirections.size) return inferDirection(managedDirections);
-  return inferDirection(layers.map(layer => {
-    try {
-      const direction = layer.direction;
-      const previous = inspectRtlMetadata(layer).metadata?.textStyle;
-      // Language Apply can change the text on a page without mirroring its layout.
-      return previous?.active === "rtl" && direction === previous.lastWritten.direction
-        ? previous.baseline.direction : direction;
-    } catch (error) {
-      return "unknown";
-    }
-  }));
-}
-
-function inspectActiveRtlMetadata(context, includeDirection = false) {
-  let restoreAvailable = false;
-  let layoutMirrored = false;
-  let complete = true;
-  const directions = [];
-  for (const page of context.pages) {
-    let shapes;
-    let remembered;
-    try {
-      remembered = readPageDirection(page.proxy);
-      if (remembered) restoreAvailable = true;
-      if (remembered && !isDirection(remembered)) complete = false;
-    } catch (error) {
-      complete = false;
-    }
-    try {
-      shapes = allPageShapes(page.proxy);
-    } catch (error) {
-      complete = false;
-      directions.push(isDirection(remembered) ? remembered : "unknown");
-      continue;
-    }
-    if (includeDirection) {
-      let direction = isDirection(remembered) ? remembered : "unknown";
-      if (remembered === "") {
-        try {
-          const layers = page.proxy.findShapes({ type: "text" });
-          const text = inferDirection(layers.map(layer => layer.direction));
-          direction = inferDirection([text, inferLayoutDirection(layers, shapes)]);
-        } catch (error) {
-          // Keep the direction unknown when the host cannot inspect the page.
-        }
-      }
-      directions.push(direction);
-    }
-    for (const shape of shapes) {
-      const { metadata } = inspectRtlMetadata(shape);
-      if (!metadata) continue;
-      if (metadata.textStyle && metadata.textStyle.active !== "baseline") {
-        restoreAvailable = true;
-      }
-      if (metadata.layout && metadata.layout.active !== "baseline") {
-        restoreAvailable = true;
-        if (metadata.layout.active === "rtl") layoutMirrored = true;
-        if (metadata.layout.active.startsWith("pending-")) complete = false;
-      }
-    }
-  }
-  return { restoreAvailable, layoutMirrored, complete, direction: inferDirection(directions) };
-}
-
 function handleRecoveryStatus(message) {
   const replyType = "recovery-status-result";
   try {
     const context = captureContext(message);
-    const state = inspectActiveRtlMetadata(context, true);
+    const state = direction.inspectActiveRtlMetadata(context, true);
     penpot.ui.sendMessage({
       type: replyType,
       requestId: message.requestId,
       ok: true,
-      restoreAvailable: hasRecovery(context.fileId) || state.restoreAvailable,
+      restoreAvailable: recovery.hasRecovery(context.fileId) || state.restoreAvailable,
       layoutMirrored: state.layoutMirrored,
       layoutStateComplete: state.complete,
       direction: state.direction,
@@ -551,89 +202,8 @@ function handleRecoveryStatus(message) {
   }
 }
 
-function planLayout(page, direction, sourceDirection, result, rememberedPageDirection = false) {
-  const candidates = new Map();
-  try {
-    const boards = page.proxy.findShapes({ type: "board" });
-    if (!Array.isArray(boards)) throw new Error("Invalid shape result.");
-    for (const board of boards) {
-      if (board && board.parent && page.proxy.root
-          && board.parent.id === page.proxy.root.id) {
-        collectMirroredLayout(board, candidates, result);
-      }
-    }
-  } catch (error) {
-    recordPageFailure(result, page.id);
-    console.error("Cannot inspect page layout.");
-    return;
-  }
-  for (const candidate of candidates.values()) {
-    try {
-      const { metadata, invalid } = inspectRtlMetadata(candidate.shape);
-      if (invalid) {
-        result.layoutConflicts += 1;
-        result.layoutMetadataConflicts += 1;
-        continue;
-      }
-      const section = metadata?.layout;
-      const activeSection = section && section.active !== "baseline" ? section : null;
-      const baselineDirection = activeSection
-        ? activeSection.baselineDirection || "ltr"
-        : (section && rememberedPageDirection ? section.baselineDirection || "ltr" : sourceDirection);
-      const active = direction === baselineDirection ? "baseline" : "rtl";
-      const shape = candidate.shape;
-      const fields = activeSection ? Object.keys(activeSection.baseline) : Object.keys(candidate.current)
-        .filter(field => !sameRecord(candidate.current[field], candidate.rtlTarget[field]));
-      if (!fields.length) continue;
-      const parentId = fields.includes("parentOffsetX") ? shape.parent?.id : undefined;
-      if (fields.includes("parentOffsetX") && !isValidId(parentId)
-          || activeSection?.parentId && activeSection.parentId !== parentId) {
-        result.layoutConflicts += 1;
-        continue;
-      }
-      const current = managedValues(shape, activeSection?.lastWritten
-        ?? Object.fromEntries(fields.map(field => [field, candidate.current[field]])), "layout");
-      const rtlTarget = Object.fromEntries(fields.map(field => {
-        let target = candidate.rtlTarget[field];
-        if (field === "x" && Object.hasOwn(candidate.rtlTarget, "parentOffsetX")) {
-          target = shape.parent.x + candidate.rtlTarget.parentOffsetX;
-        }
-        return [field, target ?? activeSection?.rtlTarget[field]];
-      }));
-      const planned = rtlMetadata.planTransition(activeSection, "layout", current, rtlTarget,
-        active, baselineDirection === "rtl" ? baselineDirection : undefined, parentId);
-      if (planned.conflict) {
-        result.layoutConflicts += 1;
-      } else if (planned.operation) {
-        result.layoutOperations.push({
-          pageId: page.id,
-          shapeId: candidate.shape.id,
-          ...planned.operation
-        });
-      }
-    } catch (error) {
-      result.failed += 1;
-      console.error("Cannot plan directional layout.");
-    }
-  }
-}
-
-function planPageDirection(page, layers, direction, result) {
-  const previous = readPageDirection(page.proxy);
-  if (typeof page.proxy.getPluginData !== "function"
-      || typeof page.proxy.setPluginData !== "function") {
-    throw new Error("Page direction storage is unavailable.");
-  }
-  const inferred = (isDirection(previous) ? previous : previous.split(":")[1])
-    || inferLayoutDirection(layers, allPageShapes(page.proxy));
-  const source = isDirection(inferred) ? inferred : oppositeDirection(direction);
-  planLayout(page, direction, source, result, Boolean(previous));
-  if (result.failedPageIds.has(page.id)) return null;
-  return { pageId: page.id, previous, direction, pending: `pending:${source}:${direction}` };
-}
-
-function planApply(context, strings, language, direction = null) {
-  const rtl = direction ? direction === "rtl" : isRtlLanguage(language);
+function planApply(context, strings, language, targetDirection = null) {
+  const rtl = targetDirection ? targetDirection === "rtl" : direction.isRtlLanguage(language);
   const result = {
     pageCount: context.pages.length,
     rtl,
@@ -654,7 +224,7 @@ function planApply(context, strings, language, direction = null) {
     styleFailed: 0,
     styleUnsupported: 0,
     layoutFailed: 0,
-    layoutFailureReasons: Object.fromEntries(LAYOUT_FAILURE_REASONS.map(reason => [reason, 0])),
+    layoutFailureReasons: layoutMirror.createLayoutFailureReasons(),
     missing: new Set(),
     operations: [],
     styleOperations: [],
@@ -667,15 +237,15 @@ function planApply(context, strings, language, direction = null) {
     let pageOperation;
     const layoutStart = result.layoutOperations.length;
     const styleStart = result.styleOperations.length;
-    const failuresBefore = managedIssues(result);
+    const failuresBefore = layoutMirror.managedIssues(result);
     try {
       textLayers = page.proxy.findShapes({ type: "text" });
       if (!Array.isArray(textLayers)) throw new Error("Invalid shape result.");
-      if (direction) {
-        pageOperation = planPageDirection(page, textLayers, direction, result);
+      if (targetDirection) {
+        pageOperation = layoutMirror.planPageDirection(page, textLayers, targetDirection, result);
       } else {
         try {
-          keepPageDirection = Boolean(readPageDirection(page.proxy));
+          keepPageDirection = Boolean(direction.readPageDirection(page.proxy));
         } catch (error) {
           keepPageDirection = true;
           result.styleConflicts += 1;
@@ -689,8 +259,8 @@ function planApply(context, strings, language, direction = null) {
     }
     if (result.failedPageIds.has(page.id)) continue;
     for (const layer of textLayers) {
-      if (direction) {
-        planTextDirection(page.id, layer, direction, result);
+      if (targetDirection) {
+        direction.planTextDirection(page.id, layer, targetDirection, result);
         continue;
       }
       let name;
@@ -712,7 +282,7 @@ function planApply(context, strings, language, direction = null) {
       try {
         const before = layer.characters;
         const after = strings[key];
-        const inspected = inspectRtlMetadata(layer);
+        const inspected = direction.inspectRtlMetadata(layer);
         const metadata = inspected.metadata;
         const managesStyle = !keepPageDirection && (rtl || Boolean(metadata && metadata.textStyle
           && metadata.textStyle.active !== "baseline"));
@@ -729,13 +299,13 @@ function planApply(context, strings, language, direction = null) {
             result.styleConflicts += 1;
             result.styleMetadataConflicts += 1;
           } else if (managesStyle) {
-            const current = textStyleValues(layer);
+            const current = direction.textStyleValues(layer);
             if (rtl && current.direction === null) {
               result.styleUnsupported += 1;
               continue;
             }
             const planned = rtlMetadata.planTransition(metadata?.textStyle, "textStyle", current,
-              rtlTextStyle(current), rtl ? "rtl" : "baseline");
+              direction.rtlTextStyle(current), rtl ? "rtl" : "baseline");
             if (planned.conflict) result.styleConflicts += 1;
             else if (planned.operation) result.styleOperations.push({
               pageId: page.id, shapeId: layer.id, ...planned.operation
@@ -747,176 +317,13 @@ function planApply(context, strings, language, direction = null) {
         console.error("Cannot inspect a text layer.");
       }
     }
-    if (pageOperation && (pageOperation.previous !== direction
+    if (pageOperation && (pageOperation.previous !== targetDirection
         || result.layoutOperations.length > layoutStart || result.styleOperations.length > styleStart)) {
       result.pageOperations.push(pageOperation);
     }
-    if (managedIssues(result) > failuresBefore) result.blockedPageIds.add(page.id);
+    if (layoutMirror.managedIssues(result) > failuresBefore) result.blockedPageIds.add(page.id);
   }
   return result;
-}
-
-function planTextDirection(pageId, layer, direction, result) {
-  try {
-    if (!isValidId(layer.id)) {
-      result.failed += 1;
-    } else if (layer.direction === "mixed" || layer.align === "mixed") {
-      result.skipped += 1;
-    } else {
-      const { metadata, invalid } = inspectRtlMetadata(layer);
-      if (invalid) {
-        result.styleConflicts += 1;
-        result.styleMetadataConflicts += 1;
-        return;
-      }
-      const current = textStyleValues(layer);
-      if (current.direction === null) {
-        result.styleUnsupported += 1;
-        return;
-      }
-      const section = metadata?.textStyle;
-      const activeSection = section && section.active !== "baseline" ? section : null;
-      if (current.direction === direction && !activeSection) return;
-      const targetActive = activeSection?.baseline.direction === direction ? "baseline" : direction;
-      const planned = rtlMetadata.planTransition(activeSection, "textStyle", current,
-        rtlTextStyle(current, true), targetActive);
-      if (planned.conflict) result.styleConflicts += 1;
-      else if (planned.operation) result.styleOperations.push({
-        pageId, shapeId: layer.id, ...planned.operation
-      });
-    }
-  } catch (error) {
-    recordManagedFailure(result, "style", "target");
-    console.error("Cannot plan text direction.");
-  }
-}
-
-function managedValues(shape, fields, kind, parentOrigin) {
-  const result = {};
-  for (const field of Object.keys(fields)) {
-    if (kind === "style") result[field] = shape[field];
-    else if (field === "flexDir") result[field] = shape.flex && shape.flex.dir;
-    else if (field === "flexAlignItems") result[field] = shape.flex && shape.flex.alignItems;
-    else if (field === "flexLeftPadding") result[field] = shape.flex && shape.flex.leftPadding;
-    else if (field === "flexRightPadding") result[field] = shape.flex && shape.flex.rightPadding;
-    else if (field === "parentOffsetX") {
-      const parentX = parentOrigin ?? shape.parent?.x;
-      const expectedOffset = fields[field];
-      result[field] = sameRecord(shape.x, parentX + expectedOffset)
-        ? expectedOffset : shape.x - parentX;
-    }
-    else if (["leftMargin", "rightMargin", "alignSelf"].includes(field)) {
-      result[field] = shape.layoutChild && shape.layoutChild[field];
-    } else result[field] = shape[field];
-  }
-  return result;
-}
-
-function setManagedValues(shape, values, kind, parentOrigin) {
-  for (const [field, value] of Object.entries(values)) {
-    if (kind === "style") shape[field] = value;
-    else if (field === "flexDir") shape.flex.dir = value;
-    else if (field === "flexAlignItems") shape.flex.alignItems = value;
-    else if (field === "flexLeftPadding") shape.flex.leftPadding = value;
-    else if (field === "flexRightPadding") shape.flex.rightPadding = value;
-    else if (field === "parentOffsetX") shape.x = parentOrigin + value;
-    else if (["leftMargin", "rightMargin", "alignSelf"].includes(field)) {
-      shape.layoutChild[field] = value;
-    } else shape[field] = value;
-  }
-}
-
-function managedIssues(plan) {
-  return plan.failed + plan.styleConflicts + plan.layoutConflicts + (plan.metadataConflicts || 0);
-}
-
-function executeManagedOperations(page, operations, kind, plan) {
-  let changed = 0;
-  let encounteredFailure = false;
-  const parentOrigins = new Map();
-  for (const operation of operations) {
-    try {
-      const shape = page.getShapeById(operation.shapeId);
-      if (!shape) {
-        plan.failed += 1;
-        continue;
-      }
-      const parentId = operation.metadata.parentId;
-      const parent = parentId ? shape.parent : null;
-      if (parentId && parent?.id !== parentId) {
-        plan.layoutConflicts += 1;
-        continue;
-      }
-      // Child writes can temporarily move a group's bounds. Anchor all siblings to its initial x.
-      if (parent && !parentOrigins.has(parentId)) parentOrigins.set(parentId, parent.x);
-      const parentOrigin = parentOrigins.get(parentId);
-      const current = managedValues(shape, operation.current, kind, parentOrigin);
-      if (!sameRecord(current, operation.current)) {
-        if (kind === "style") plan.styleConflicts += 1;
-        else plan.layoutConflicts += 1;
-        continue;
-      }
-      const sectionName = kind === "style" ? "textStyle" : "layout";
-      const pendingMetadata = {
-        ...operation.metadata,
-        active: `pending-${operation.metadata.active}`
-      };
-      try {
-        writeRtlMetadata(shape, sectionName, pendingMetadata);
-      } catch (error) {
-        recordManagedFailure(plan, kind, "metadata");
-        encounteredFailure = true;
-        continue;
-      }
-      let changedAny = false;
-      let propertyFailed = false;
-      if (!sameRecord(current, operation.target)) {
-        for (const [field, value] of Object.entries(operation.target)) {
-          try {
-            const fieldTarget = { [field]: value };
-            const fieldCurrent = managedValues(shape, fieldTarget, kind, parentOrigin);
-            if (sameRecord(fieldCurrent, fieldTarget)) continue;
-            setManagedValues(shape, fieldTarget, kind, parentOrigin);
-            if (!sameRecord(managedValues(shape, fieldTarget, kind, parentOrigin), fieldTarget)) {
-              throw new Error("Managed property readback failed.");
-            }
-            changedAny = true;
-          } catch (error) {
-            recordManagedFailure(plan, kind, field);
-            encounteredFailure = true;
-            propertyFailed = true;
-          }
-        }
-        if (changedAny) changed += 1;
-        if (!sameRecord(managedValues(shape, operation.target, kind, parentOrigin), operation.target)) {
-          if (!propertyFailed) recordManagedFailure(plan, kind, "target");
-          encounteredFailure = true;
-          continue;
-        }
-      }
-      try {
-        writeRtlMetadata(shape, sectionName, operation.metadata);
-      } catch (error) {
-        recordManagedFailure(plan, kind, "metadata");
-        encounteredFailure = true;
-      }
-    } catch (error) {
-      recordManagedFailure(plan, kind, "target");
-      encounteredFailure = true;
-    }
-  }
-  if (encounteredFailure) {
-    if (kind === "style") {
-      console.error(`Some RTL text style updates were skipped (${plan.styleFailed}).`);
-    } else {
-      const details = LAYOUT_FAILURE_REASONS
-        .filter(reason => plan.layoutFailureReasons[reason] > 0)
-        .map(reason => `${reason}: ${plan.layoutFailureReasons[reason]}`)
-        .join(", ");
-      console.error(`Some RTL layout updates were skipped (${details}).`);
-    }
-  }
-  return changed;
 }
 
 function executeMutation(context, plan, execution, executePage) {
@@ -1032,11 +439,11 @@ function executeApply(context, plan) {
     const { proxy: page, pageOperation } = target;
     if (pageOperation) {
       try {
-        if (readPageDirection(page) !== pageOperation.previous) {
+        if (direction.readPageDirection(page) !== pageOperation.previous) {
           throw new Error("Page direction changed.");
         }
         if (pageOperation.previous !== pageOperation.pending) {
-          writePageDirection(page, pageOperation.pending);
+          direction.writePageDirection(page, pageOperation.pending);
         }
       } catch (error) {
         recordPageFailure(plan, target.id);
@@ -1064,7 +471,7 @@ function executeApply(context, plan) {
           readbackFailed = true;
         }
         if (readbackFailed || actualText !== operation.before) {
-          recordRecovery(operation, actualText);
+          recovery.recordRecovery(operation, actualText);
         }
         if (!readbackFailed && actualText === operation.after) execution.changed += 1;
         else plan.failed += 1;
@@ -1073,14 +480,16 @@ function executeApply(context, plan) {
         console.error("Cannot update a text layer.");
       }
     }
-    const issuesBefore = managedIssues(plan);
-    execution.styled += executeManagedOperations(page, target.styleOperations, "style", plan);
-    execution.mirrored += executeManagedOperations(page, target.layoutOperations, "layout", plan);
+    const issuesBefore = layoutMirror.managedIssues(plan);
+    execution.styled += layoutMirror.executeManagedOperations(page, target.styleOperations, "style", plan);
+    execution.mirrored += layoutMirror.executeManagedOperations(page, target.layoutOperations, "layout", plan);
     if (pageOperation && !plan.failedPageIds.has(target.id) && !plan.blockedPageIds.has(target.id)
-        && issuesBefore === managedIssues(plan)) {
+        && issuesBefore === layoutMirror.managedIssues(plan)) {
       try {
-        if (readPageDirection(page) !== pageOperation.pending) throw new Error("Page direction changed.");
-        writePageDirection(page, pageOperation.direction);
+        if (direction.readPageDirection(page) !== pageOperation.pending) {
+          throw new Error("Page direction changed.");
+        }
+        direction.writePageDirection(page, pageOperation.direction);
       } catch (error) {
         recordPageFailure(plan, target.id);
       }
@@ -1103,7 +512,7 @@ async function handleApply(message) {
     let execution = executeApply(context, plan);
     if (execution.then) execution = await execution;
     const contextMatches = activeContextStillMatches(context);
-    const state = inspectActiveRtlMetadata(context, contextMatches);
+    const state = direction.inspectActiveRtlMetadata(context, contextMatches);
     penpot.ui.sendMessage({
       type: replyType,
       requestId: message.requestId,
@@ -1136,7 +545,7 @@ async function handleApply(message) {
       layoutFailed: plan.layoutFailed,
       layoutFailureReasons: plan.layoutFailureReasons,
       historyFailed: execution.historyFailed,
-      restoreAvailable: hasRecovery(context.fileId) || state.restoreAvailable,
+      restoreAvailable: recovery.hasRecovery(context.fileId) || state.restoreAvailable,
       missing: [...plan.missing].sort()
     });
   } catch (error) {
@@ -1149,196 +558,15 @@ async function handleApply(message) {
   }
 }
 
-function planRestore(context) {
-  const fileJournal = getFileJournal(context.fileId);
-  const pages = new Map(context.pages.map(page => [page.id, page.proxy]));
-  const result = {
-    pageCount: context.pages.length,
-    targeted: 0,
-    skipped: 0,
-    conflicts: 0,
-    styleConflicts: 0,
-    styleMetadataConflicts: 0,
-    layoutConflicts: 0,
-    layoutMetadataConflicts: 0,
-    metadataConflicts: 0,
-    layoutSkipped: 0,
-    layoutUnsupported: 0,
-    layoutSubtreesSkipped: 0,
-    styleFailed: 0,
-    layoutFailed: 0,
-    layoutFailureReasons: Object.fromEntries(LAYOUT_FAILURE_REASONS.map(reason => [reason, 0])),
-    missingTargets: 0,
-    failed: 0,
-    failedPages: 0,
-    failedPageIds: new Set(),
-    blockedPageIds: new Set(),
-    operations: [],
-    styleOperations: [],
-    layoutOperations: [],
-    pageOperations: []
-  };
-  if (fileJournal) {
-    const journalPages = context.scope === "file"
-      ? [...fileJournal.entries()]
-      : [[context.currentPageId, fileJournal.get(context.currentPageId)]];
-    for (const [pageId, pageJournal] of journalPages) {
-      if (!pageJournal) continue;
-      const page = pages.get(pageId);
-      if (!page) {
-        result.targeted += pageJournal.size;
-        result.missingTargets += pageJournal.size;
-        continue;
-      }
-      for (const [shapeId, entry] of pageJournal.entries()) {
-        result.targeted += 1;
-        try {
-          const layer = page.getShapeById(shapeId);
-          if (!layer) {
-            result.missingTargets += 1;
-            continue;
-          }
-          const currentText = layer.characters;
-          if (currentText !== entry.lastWrittenText) {
-            result.conflicts += 1;
-          } else if (hasMixedTextStyle(layer)) {
-            result.skipped += 1;
-          } else {
-            result.operations.push({
-              fileId: context.fileId,
-              pageId,
-              shapeId,
-              before: currentText,
-              after: entry.originalText
-            });
-          }
-        } catch (error) {
-          result.failed += 1;
-          console.error("Cannot inspect a recovery target.");
-        }
-      }
-    }
-  }
-  for (const page of context.pages) {
-    const issuesBefore = managedIssues(result);
-    let shapes;
-    try {
-      shapes = allPageShapes(page.proxy);
-    } catch (error) {
-      recordPageFailure(result, page.id);
-      continue;
-    }
-    try {
-      const previous = readPageDirection(page.proxy);
-      if (previous) result.pageOperations.push({ pageId: page.id, previous });
-    } catch (error) {
-      recordPageFailure(result, page.id);
-    }
-    for (const shape of shapes) {
-      const inspected = inspectRtlMetadata(shape);
-      if (inspected.invalid) {
-        result.metadataConflicts += 1;
-        continue;
-      }
-      try {
-        const metadata = inspected.metadata;
-        for (const [sectionName, kind, destination] of [
-          ["textStyle", "style", result.styleOperations],
-          ["layout", "layout", result.layoutOperations]
-        ]) {
-          const section = metadata && metadata[sectionName];
-          if (!section || section.active === "baseline") continue;
-          if (section.parentId && section.parentId !== shape.parent?.id) {
-            result.layoutConflicts += 1;
-            continue;
-          }
-          const current = managedValues(shape, section.lastWritten, kind);
-          const planned = rtlMetadata.planTransition(section, sectionName, current,
-            section.rtlTarget, "baseline");
-          if (planned.conflict) {
-            if (kind === "style") result.styleConflicts += 1;
-            else result.layoutConflicts += 1;
-          } else if (planned.operation) {
-            destination.push({
-              pageId: page.id, shapeId: shape.id, ...planned.operation,
-              ...(kind === "layout" ? { depth: layoutDepth(shape) } : {})
-            });
-          }
-        }
-      } catch (error) {
-        result.failed += 1;
-        console.error("Cannot plan RTL recovery metadata.");
-      }
-    }
-    if (managedIssues(result) > issuesBefore) result.blockedPageIds.add(page.id);
-  }
-  result.layoutOperations.sort((left, right) => left.depth - right.depth);
-  return result;
-}
-
-function layoutDepth(shape) {
-  const ancestors = new Set();
-  for (let parent = shape.parent; parent; parent = parent.parent) {
-    if (ancestors.has(parent.id)) throw new Error("Invalid layout hierarchy.");
-    ancestors.add(parent.id);
-  }
-  return ancestors.size;
-}
-
-function executeRestore(context, plan) {
-  const execution = { restored: 0, stylesRestored: 0, layoutsRestored: 0, historyFailed: false };
-  return executeMutation(context, plan, execution, target => {
-    const { proxy: page, pageOperation } = target;
-    for (const operation of target.operations) {
-      try {
-        const layer = page.getShapeById(operation.shapeId);
-        if (!layer) {
-          plan.missingTargets += 1;
-          continue;
-        }
-        if (layer.characters !== operation.before) {
-          plan.conflicts += 1;
-          continue;
-        }
-        if (hasMixedTextStyle(layer)) {
-          plan.skipped += 1;
-          continue;
-        }
-        layer.characters = operation.after;
-        if (layer.characters === operation.after) {
-          execution.restored += 1;
-          removeRecovery(operation.fileId, operation.pageId, operation.shapeId);
-        } else {
-          plan.failed += 1;
-        }
-      } catch (error) {
-        plan.failed += 1;
-        console.error("Cannot restore a text layer.");
-      }
-    }
-    const issuesBefore = managedIssues(plan);
-    execution.stylesRestored += executeManagedOperations(page, target.styleOperations, "style", plan);
-    execution.layoutsRestored += executeManagedOperations(page, target.layoutOperations, "layout", plan);
-    if (pageOperation && !plan.blockedPageIds.has(target.id) && issuesBefore === managedIssues(plan)) {
-      try {
-        if (readPageDirection(page) !== pageOperation.previous) throw new Error("Page direction changed.");
-        writePageDirection(page, "");
-      } catch (error) {
-        recordPageFailure(plan, target.id);
-      }
-    }
-  });
-}
-
 async function handleRestore(message) {
   const replyType = "restore-result";
   try {
     const context = captureContext(message);
-    const plan = planRestore(context);
-    let execution = executeRestore(context, plan);
+    const plan = recovery.planRestore(context);
+    let execution = recovery.executeRestore(context, plan);
     if (execution.then) execution = await execution;
     const contextMatches = activeContextStillMatches(context);
-    const state = inspectActiveRtlMetadata(context, contextMatches);
+    const state = direction.inspectActiveRtlMetadata(context, contextMatches);
     penpot.ui.sendMessage({
       type: replyType,
       requestId: message.requestId,
@@ -1370,7 +598,7 @@ async function handleRestore(message) {
       failed: plan.failed,
       historyFailed: execution.historyFailed,
       restoreAvailable: plan.failedPages > 0
-        || hasRecovery(context.fileId) || state.restoreAvailable
+        || recovery.hasRecovery(context.fileId) || state.restoreAvailable
     });
   } catch (error) {
     console.error("Recovery failed.");

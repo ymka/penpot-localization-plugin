@@ -8,6 +8,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
     "src/translation-validation.js",
     "src/rtl-metadata.js",
+    "src/direction.js",
+    "src/layout-mirror.js",
+    "src/recovery.js",
     "src/plugin.js",
 )
 OUTPUT = ROOT / "plugin/plugin.js"

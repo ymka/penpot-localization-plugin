@@ -18,7 +18,7 @@ python3 scripts/build_plugin.py --check
 
 ## Running tests
 
-Requires Node.js 22+ and Python 3.9+ with no dependencies to install. From the repository root:
+Requires Node.js 22+ and Python 3.14+ with no dependencies to install. From the repository root:
 
 ```sh
 python3 scripts/build_plugin.py --check

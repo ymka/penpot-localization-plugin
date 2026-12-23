@@ -2253,10 +2253,10 @@ test('all 10 built-in RTL base language codes display readable English names', a
   const options = app.elements.get('language').children.slice(1).map(option => [option.value, option.text]);
   assert.deepEqual(options, expected);
 
-  // Every built-in RTL base code in src/plugin.js has a human-readable English display name.
-  const pluginSource = readFileSync(path.join(__dirname, '..', 'src', 'plugin.js'), 'utf8');
-  const match = pluginSource.match(/const RTL_BASE_LANGUAGES = new Set\(\[([^\]]+)\]\)/);
-  assert.ok(match, 'RTL_BASE_LANGUAGES should be declared in src/plugin.js');
+  // Every built-in RTL base code in src/direction.js has a human-readable English display name.
+  const directionSource = readFileSync(path.join(__dirname, '..', 'src', 'direction.js'), 'utf8');
+  const match = directionSource.match(/const RTL_BASE_LANGUAGES = new Set\(\[([^\]]+)\]\)/);
+  assert.ok(match, 'RTL_BASE_LANGUAGES should be declared in src/direction.js');
   const baseCodes = Array.from(match[1].matchAll(/"([a-z]+)"/g), m => m[1]);
   assert.equal(baseCodes.length, 10);
   const labelsByCode = new Map(options);
@@ -2439,5 +2439,26 @@ test('saved-import loading parses and encodes JSON once on the UI side and reuse
   assert.deepEqual(
     app.elements.get('language').children.slice(1).map(option => [option.value, option.text]),
     [['DE', 'German (DE)']]
+  );
+});
+
+test('UI and adapter translation validation limits stay aligned', () => {
+  const extractLimits = (source, label) => {
+    const match = source.match(/const TRANSLATION_LIMITS = (\{[\s\S]*?\});/);
+    assert.ok(match, `TRANSLATION_LIMITS should be declared in ${label}`);
+    const limits = vm.runInNewContext(`(${match[1]})`);
+    return {
+      ...limits,
+      languageCodePattern: limits.languageCodePattern.toString()
+    };
+  };
+  const uiSource = readFileSync(path.join(pluginDirectory, scriptSource), 'utf8');
+  const adapterSource = readFileSync(
+    path.join(__dirname, '..', 'src', 'translation-validation.js'),
+    'utf8'
+  );
+  assert.deepEqual(
+    extractLimits(uiSource, 'plugin/ui.js'),
+    extractLimits(adapterSource, 'src/translation-validation.js')
   );
 });
