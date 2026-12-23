@@ -86,10 +86,21 @@ Storage failures (cleared, denied, or full browser storage) are reported separat
 - **Language dropdown disabled or import rejected:** check the status message and the [JSON requirements](#translation-json), then select a valid file and wait for reading to finish.
 - **Missing keys or no layers updated:** compare reported keys with the selected language map, check text-layer names and scope, and reselect the JSON file after saving changes. Status distinguishes already-matching text, missing keys, and failed updates.
 - **404 at `/` or `/translations.json`:** expected. Install through `/manifest.json` and import translations through the plugin's file picker.
+- **Standalone browser error on `index.html`:** expected. Opening `index.html` directly outside Penpot is rejected; install via `manifest.json` and launch the plugin inside Penpot.
 
 ## Hosting
 
 Serve the contents of [`plugin/`](plugin/) together in one directory on a static HTTPS host, then install the plugin using that directory's `manifest.json` URL. Relative asset URLs work under a static subpath.
+
+For Penpot Cloud deployments, configure your static host to send this HTTP response header on `index.html` (or all plugin responses):
+
+```http
+Content-Security-Policy: frame-ancestors https://design.penpot.app;
+```
+
+Browsers ignore `frame-ancestors` inside `<meta>` tags, so this restriction must be configured as an HTTP header.
+
+If you need to support self-hosted Penpot deployments, list those exact HTTPS Penpot origins explicitly (for example, `Content-Security-Policy: frame-ancestors https://design.penpot.app https://penpot.example.com;`). Omitting `frame-ancestors` or using a wildcard (`*` or `https:`) is an explicit security tradeoff: while the plugin UI rejects standalone top-level execution, validates and pins the first accepted parent origin, and scopes subsequent `postMessage` calls to that pinned origin, any HTTPS page allowed to frame `index.html` could still forge the initial handshake and receive a translation file that a user selects inside that framed page.
 
 ## Development
 
