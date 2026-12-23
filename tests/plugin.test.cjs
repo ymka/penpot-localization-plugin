@@ -882,19 +882,38 @@ test('managed RTL layout mirrors supported board contents and reverses idempoten
   const plainChild = withPluginData({ id: 'plain-child', x: 240, width: 40,
     constraintsHorizontal: 'left', children: [], flipX: false,
     isComponentInstance: () => false });
-  const grid = withPluginData({ id: 'grid', x: 0, width: 20, constraintsHorizontal: 'left',
-    grid: { dir: 'row' }, children: [], isComponentInstance: () => false });
-  const component = withPluginData({ id: 'component', x: 0, width: 20,
-    constraintsHorizontal: 'left', children: [], isComponentInstance: () => true });
+  const gridChild = withPluginData({ id: 'grid-child', x: 114, width: 10,
+    constraintsHorizontal: 'left', children: [], isComponentInstance: () => false });
+  const grid = withPluginData({ id: 'grid', x: 110, width: 40, constraintsHorizontal: 'left',
+    grid: { dir: 'row' }, children: [gridChild], isComponentInstance: () => false });
+  gridChild.parent = grid;
+  const componentChild = withPluginData({ id: 'component-child', x: 124, width: 10,
+    constraintsHorizontal: 'left', children: [], isComponentInstance: () => true,
+    isComponentCopyInstance: () => true, isComponentMainInstance: () => false });
+  const component = withPluginData({ id: 'component', x: 120, width: 20,
+    constraintsHorizontal: 'left', children: [componentChild], isComponentInstance: () => true,
+    isComponentCopyInstance: () => true, isComponentMainInstance: () => false });
+  componentChild.parent = component;
+  const mainComponentChild = withPluginData({ id: 'main-component-child', x: 144, width: 10,
+    constraintsHorizontal: 'left', children: [], isComponentInstance: () => true,
+    isComponentMainInstance: () => true });
+  const mainComponent = withPluginData({ id: 'main-component', x: 140, width: 20,
+    constraintsHorizontal: 'left', children: [mainComponentChild], isComponentInstance: () => true,
+    isComponentMainInstance: () => true });
+  mainComponentChild.parent = mainComponent;
   const board = withPluginData({ id: 'board', x: 100, width: 300, parent: rootShape,
-    children: [flexBoard, plainChild, grid, component], isComponentInstance: () => false });
+    children: [flexBoard, plainChild, grid, component, mainComponent], isComponentInstance: () => false });
   flexBoard.parent = board;
   plainChild.parent = board;
   grid.parent = board;
   component.parent = board;
+  mainComponent.parent = board;
   const label = rtlText('i18n.login.title');
   label.parent = board;
-  const shapes = [board, flexBoard, marginChild, plainChild, grid, component, label];
+  const shapes = [
+    board, flexBoard, marginChild, plainChild,
+    grid, gridChild, component, componentChild, mainComponent, mainComponentChild, label
+  ];
   const layoutPage = {
     id: 'layout-page', root: rootShape,
     findShapes(criteria) {
@@ -907,10 +926,10 @@ test('managed RTL layout mirrors supported board contents and reverses idempoten
   };
   const app = runtime([layoutPage]);
   const rtl = app.switchDirection('rtl');
-  assert.equal(rtl.layoutSkipped, 2);
-  assert.equal(rtl.layoutSubtreesSkipped, 2);
+  assert.equal(rtl.layoutSkipped, 3);
+  assert.equal(rtl.layoutSubtreesSkipped, 3);
   assert.equal(rtl.layoutUnsupported, 0);
-  assert.ok(rtl.mirrored >= 3);
+  assert.ok(rtl.mirrored >= 5);
   assert.equal(board.x, 100, 'the top-level board stays fixed');
   assert.equal(flexBoard.x, 280);
   assert.equal(flexBoard.constraintsHorizontal, 'left');
@@ -923,16 +942,30 @@ test('managed RTL layout mirrors supported board contents and reverses idempoten
   assert.equal(marginChild.layoutChild.alignSelf, 'end');
   assert.equal(plainChild.x, 220);
   assert.equal(plainChild.flipX, false);
-  assert.equal(grid.x, 0);
-  assert.equal(component.x, 0);
+  assert.equal(grid.x, 350, 'grid board outer position mirrors inside a supported parent');
+  assert.equal(grid.constraintsHorizontal, 'right');
+  assert.equal(gridChild.x, 114, 'grid internal subtree stays unchanged');
+  assert.equal(gridChild.constraintsHorizontal, 'left');
+  assert.equal(component.x, 360, 'component copy outer position mirrors inside a supported parent');
+  assert.equal(component.constraintsHorizontal, 'right');
+  assert.equal(componentChild.x, 124, 'component copy internal subtree stays unchanged');
+  assert.equal(componentChild.constraintsHorizontal, 'left');
+  assert.equal(mainComponent.x, 140, 'main component outer position stays unchanged');
+  assert.equal(mainComponent.constraintsHorizontal, 'left');
+  assert.equal(mainComponentChild.x, 144, 'main component internal subtree stays unchanged');
 
   const repeated = app.switchDirection('rtl', { requestId: 2 });
   assert.equal(repeated.mirrored, 0);
   const reversed = app.switchDirection('ltr', { requestId: 3 });
-  assert.ok(reversed.mirrored >= 3);
+  assert.ok(reversed.mirrored >= 5);
   assert.equal(flexBoard.x, 120);
   assert.equal(flexBoard.flex.alignItems, 'start');
   assert.equal(plainChild.x, 240);
+  assert.equal(grid.x, 110);
+  assert.equal(grid.constraintsHorizontal, 'left');
+  assert.equal(component.x, 120);
+  assert.equal(component.constraintsHorizontal, 'left');
+  assert.equal(mainComponent.x, 140);
   assert.equal(label.direction, 'ltr');
   assert.equal(label.characters, 'Original');
 });
@@ -2405,4 +2438,190 @@ test('adapter reuses a single TextEncoder across saved-import and apply validati
 
   assert.equal(encoderCreations, 1, 'adapter should construct TextEncoder only once');
   assert.ok(encodeCalls >= 5, `expected reused TextEncoder across validations, saw ${encodeCalls} encode calls`);
+});
+
+test('restoreAvailable is scope-filtered for session text recovery and preserves deleted-page visibility in file scope', async () => {
+  const layerA = text('i18n.login.title', 'Original A');
+  const layerB = text('i18n.login.title', 'Original B');
+  const layerC = text('i18n.login.title', 'Original C');
+  const pageA = page(layerA);
+  const pageB = page(layerB);
+  const pageC = page(layerC);
+  const currentFile = { id: 'file-a', pages: [pageA, pageB, pageC] };
+  const app = runtime([pageA, pageB, pageC], { currentFile });
+
+  const applied = await app.apply({
+    scope: 'file',
+    language: 'ES',
+    translations: { ES: { 'login.title': 'Hola' } }
+  });
+  assert.equal(applied.changed, 3);
+  assert.equal(applied.restoreAvailable, true);
+
+  // Restore pageA in page scope: pageA is clean while pageB/pageC still have session text recovery.
+  const restoredA = app.restore({ requestId: 2, scope: 'page' });
+  assert.equal(restoredA.restored, 1);
+  assert.equal(restoredA.restoreAvailable, false, 'page scope disables restore once current page has no entries');
+  assert.equal(layerA.characters, 'Original A');
+  assert.equal(layerB.characters, 'Hola');
+
+  app.send({ type: 'recovery-status-request', requestId: 3, fileId: 'file-a', scope: 'page' });
+  assert.equal(app.messages.at(-1).restoreAvailable, false);
+
+  app.send({ type: 'recovery-status-request', requestId: 4, fileId: 'file-a', scope: 'file' });
+  assert.equal(app.messages.at(-1).restoreAvailable, true, 'file scope still reports recovery on other pages');
+
+  // Switch active page to pageB: page scope enables restore again.
+  app.penpot.currentPage = pageB;
+  app.send({ type: 'recovery-status-request', requestId: 5, fileId: 'file-a', scope: 'page' });
+  assert.equal(app.messages.at(-1).restoreAvailable, true);
+
+  // Restore pageB and pageC, then delete pageC before restoring pageC so only a deleted page remains in journal.
+  const restoredB = app.restore({ requestId: 6, scope: 'page' });
+  assert.equal(restoredB.restoreAvailable, false);
+  app.penpot.currentPage = pageA;
+  currentFile.pages = [pageA, pageB];
+
+  app.send({ type: 'recovery-status-request', requestId: 7, fileId: 'file-a', scope: 'page' });
+  assert.equal(app.messages.at(-1).restoreAvailable, false);
+  app.send({ type: 'recovery-status-request', requestId: 8, fileId: 'file-a', scope: 'file' });
+  assert.equal(app.messages.at(-1).restoreAvailable, true,
+    'file scope keeps deleted-page recovery entries visible to match planRestore missingTargets');
+  const restoredMissing = app.restore({ requestId: 9, scope: 'file' });
+  assert.equal(restoredMissing.missingTargets, 1);
+  assert.equal(restoredMissing.restoreAvailable, true);
+});
+
+test('component copies mirror outer flex placement and translate while main components stay unmodified across Apply, direction switch, and inference', () => {
+  const rootShape = { id: 'root' };
+  const copyInnerChild = withPluginData({ id: 'copy-inner', x: 14, width: 20,
+    constraintsHorizontal: 'left', children: [], isComponentInstance: () => true,
+    isComponentCopyInstance: () => true, isComponentMainInstance: () => false });
+  const copyButton = withPluginData({ id: 'copy-btn', x: 10, width: 80,
+    constraintsHorizontal: 'left',
+    flex: { dir: 'row', alignItems: 'center', leftPadding: 4, rightPadding: 12 },
+    layoutChild: { absolute: false, marginType: 'multiple', leftMargin: 6, rightMargin: 18, alignSelf: 'start' },
+    children: [copyInnerChild],
+    isComponentInstance: () => true, isComponentCopyInstance: () => true, isComponentMainInstance: () => false });
+  copyInnerChild.parent = copyButton;
+
+  const mainInnerChild = withPluginData({ id: 'main-inner', x: 14, width: 20,
+    constraintsHorizontal: 'left', children: [], isComponentInstance: () => true,
+    isComponentMainInstance: () => true });
+  const mainButton = withPluginData({ id: 'main-btn', x: 10, width: 80,
+    constraintsHorizontal: 'left',
+    flex: { dir: 'row', alignItems: 'center', leftPadding: 4, rightPadding: 12 },
+    layoutChild: { absolute: false, marginType: 'multiple', leftMargin: 6, rightMargin: 18, alignSelf: 'start' },
+    children: [mainInnerChild],
+    isComponentInstance: () => true, isComponentMainInstance: () => true });
+  mainInnerChild.parent = mainButton;
+
+  const columnBoard = withPluginData({ id: 'col-board', x: 0, width: 300, parent: rootShape,
+    flex: { dir: 'column', alignItems: 'start', leftPadding: 8, rightPadding: 16 },
+    children: [copyButton, mainButton],
+    isComponentInstance: () => false, isComponentMainInstance: () => false });
+  copyButton.parent = columnBoard;
+  mainButton.parent = columnBoard;
+
+  const copyText = rtlText('i18n.btn.ok', 'OK');
+  copyText.isComponentInstance = () => true;
+  copyText.isComponentCopyInstance = () => true;
+  copyText.isComponentMainInstance = () => false;
+
+  const mainTaggedText = rtlText('i18n.btn.ok', 'Master OK');
+  mainTaggedText.isComponentInstance = () => true;
+  mainTaggedText.isComponentMainInstance = () => true;
+
+  const mainUntaggedText = rtlText('Master Label', 'Master Label');
+  mainUntaggedText.isComponentInstance = () => true;
+  mainUntaggedText.isComponentMainInstance = () => true;
+
+  const shapes = [
+    columnBoard, copyButton, copyInnerChild, mainButton, mainInnerChild,
+    copyText, mainTaggedText, mainUntaggedText
+  ];
+  const screenPage = {
+    id: 'component-page', root: rootShape,
+    findShapes(criteria) {
+      if (!criteria) return shapes;
+      if (criteria.type === 'text') return [copyText, mainTaggedText, mainUntaggedText];
+      if (criteria.type === 'board') return [columnBoard, copyButton, mainButton];
+      return [];
+    },
+    getShapeById(id) { return shapes.find(shape => shape.id === id) || null; }
+  };
+
+  const app = runtime([screenPage]);
+
+  // Apply Arabic: copy text translates + styles RTL; main component tagged text is skipped cleanly.
+  const applied = app.apply({
+    requestId: 1,
+    language: 'AR',
+    translations: { AR: { 'btn.ok': 'موافق' } }
+  });
+  assert.equal(applied.tagged, 2);
+  assert.equal(applied.changed, 1);
+  assert.equal(applied.mainComponentSkipped, 1);
+  assert.equal(applied.styled, 1);
+  assert.equal(copyText.characters, 'موافق');
+  assert.equal(copyText.direction, 'rtl');
+  assert.equal(copyText.align, 'right');
+  assert.equal(mainTaggedText.characters, 'Master OK');
+  assert.equal(mainTaggedText.direction, 'ltr');
+  assert.equal(mainTaggedText.align, 'left');
+  assert.equal(mainTaggedText.getPluginData('localization.rtl.v1'), '');
+  assert.equal(mainUntaggedText.characters, 'Master Label');
+
+  // Switch to RTL: copy outer margins/alignSelf mirror, copy internals stay LTR, main component untouched.
+  const rtl = app.switchDirection('rtl', { requestId: 2 });
+  assert.equal(rtl.mainComponentSkipped, 2, 'both tagged and untagged text inside main components are skipped');
+  assert.equal(rtl.layoutSubtreesSkipped, 2, 'copy internal subtree + main component are reported');
+  assert.equal(copyButton.layoutChild.leftMargin, 18);
+  assert.equal(copyButton.layoutChild.rightMargin, 6);
+  assert.equal(copyButton.layoutChild.alignSelf, 'end');
+  assert.equal(copyButton.flex.dir, 'row', 'copy internal flex stays untouched');
+  assert.equal(copyButton.flex.leftPadding, 4);
+  assert.equal(copyInnerChild.x, 14);
+  assert.equal(mainButton.layoutChild.leftMargin, 6, 'main component outer margins stay untouched');
+  assert.equal(mainButton.layoutChild.rightMargin, 18);
+  assert.equal(mainButton.layoutChild.alignSelf, 'start');
+  assert.equal(mainButton.getPluginData('localization.rtl.v1'), '');
+  assert.equal(mainTaggedText.direction, 'ltr');
+  assert.equal(mainUntaggedText.direction, 'ltr');
+
+  // Restore reverts copy outer layout and text while keeping main component untouched.
+  const restored = app.restore({ requestId: 3 });
+  assert.equal(restored.restored, 1);
+  assert.equal(copyText.characters, 'OK');
+  assert.equal(copyText.direction, 'ltr');
+  assert.equal(copyButton.layoutChild.leftMargin, 6);
+  assert.equal(copyButton.layoutChild.rightMargin, 18);
+  assert.equal(copyButton.layoutChild.alignSelf, 'start');
+  assert.equal(mainTaggedText.characters, 'Master OK');
+  assert.equal(mainButton.layoutChild.leftMargin, 6);
+
+  // Direction inference ignores main component text layers so an LTR master on an RTL page doesn't report mixed.
+  copyText.direction = 'rtl';
+  app.send({ type: 'recovery-status-request', requestId: 4, fileId: 'file-a', scope: 'page' });
+  assert.equal(app.messages.at(-1).direction, 'rtl');
+});
+
+test('throwing isComponentMainInstance is isolated per text layer without blocking other layers', () => {
+  const broken = rtlText('i18n.login.title', 'Broken');
+  broken.isComponentMainInstance = () => { throw new Error('Host component error'); };
+  const good = rtlText('i18n.login.title', 'Good');
+  const testPage = page(broken, good);
+  const app = runtime([testPage]);
+
+  const applied = app.apply({ requestId: 1 });
+  assert.equal(applied.changed, 1);
+  assert.equal(applied.failed, 1);
+  assert.equal(good.characters, 'Hola');
+  assert.equal(broken.characters, 'Broken');
+
+  const rtl = app.switchDirection('rtl', { requestId: 2 });
+  assert.equal(rtl.styled, 1);
+  assert.equal(rtl.styleFailed, 1);
+  assert.equal(good.direction, 'rtl');
+  assert.equal(broken.direction, 'ltr');
 });

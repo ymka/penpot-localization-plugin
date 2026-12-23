@@ -1,5 +1,12 @@
 // Layout mirroring planning and managed RTL property reads/writes.
-function createLayoutMirror({ isValidId, rtlMetadata, direction, allPageShapes, recordPageFailure }) {
+function createLayoutMirror({
+  isValidId,
+  isComponentMainInstance,
+  rtlMetadata,
+  direction,
+  allPageShapes,
+  recordPageFailure
+}) {
   const LAYOUT_FAILURE_REASONS = [
     "alignment", "constraints", "flexDirection", "margins",
     "metadata", "padding", "position", "target"
@@ -61,7 +68,9 @@ function createLayoutMirror({ isValidId, rtlMetadata, direction, allPageShapes, 
   }
 
   function isComponentManaged(shape) {
-    return typeof shape.isComponentInstance === "function" && shape.isComponentInstance();
+    return isComponentMainInstance(shape)
+      || (typeof shape.isComponentInstance === "function" && shape.isComponentInstance())
+      || (typeof shape.isComponentCopyInstance === "function" && shape.isComponentCopyInstance());
   }
 
   function layoutDepth(shape) {
@@ -113,11 +122,7 @@ function createLayoutMirror({ isValidId, rtlMetadata, direction, allPageShapes, 
     }
     if (!Array.isArray(shape.children)) return;
     for (const child of shape.children) {
-      if (!child || isComponentManaged(child)) {
-        recordLayoutSkip(result, "subtree");
-        continue;
-      }
-      if (child.grid) {
+      if (!child || isComponentMainInstance(child)) {
         recordLayoutSkip(result, "subtree");
         continue;
       }

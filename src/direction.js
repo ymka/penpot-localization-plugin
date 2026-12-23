@@ -1,5 +1,5 @@
 // Direction detection, RTL metadata I/O, direction inference, and text direction planning.
-function createDirection({ isValidId, rtlMetadata, allPageShapes }) {
+function createDirection({ isValidId, isComponentMainInstance, rtlMetadata, allPageShapes }) {
   const RTL_METADATA_KEY = "localization.rtl.v1";
   const PAGE_DIRECTION_KEY = "localization.page-direction.v1";
   const RTL_BASE_LANGUAGES = new Set([
@@ -110,6 +110,7 @@ function createDirection({ isValidId, rtlMetadata, allPageShapes }) {
     if (managedDirections.size) return inferDirection(managedDirections);
     return inferDirection(layers.map(layer => {
       try {
+        if (isComponentMainInstance(layer)) return "unknown";
         const direction = layer.direction;
         const previous = inspectRtlMetadata(layer).metadata?.textStyle;
         // Language Apply can change the text on a page without mirroring its layout.
@@ -147,7 +148,13 @@ function createDirection({ isValidId, rtlMetadata, allPageShapes }) {
         let direction = isDirection(remembered) ? remembered : "unknown";
         if (remembered === "") {
           try {
-            const layers = page.proxy.findShapes({ type: "text" });
+            const layers = page.proxy.findShapes({ type: "text" }).filter(layer => {
+              try {
+                return !isComponentMainInstance(layer);
+              } catch (error) {
+                return false;
+              }
+            });
             const text = inferDirection(layers.map(layer => layer.direction));
             direction = inferDirection([text, inferLayoutDirection(layers, shapes)]);
           } catch (error) {
@@ -174,7 +181,9 @@ function createDirection({ isValidId, rtlMetadata, allPageShapes }) {
 
   function planTextDirection(pageId, layer, direction, result) {
     try {
-      if (!isValidId(layer.id)) {
+      if (isComponentMainInstance(layer)) {
+        result.mainComponentSkipped += 1;
+      } else if (!isValidId(layer.id)) {
         result.failed += 1;
       } else if (layer.direction === "mixed" || layer.align === "mixed") {
         result.skipped += 1;
