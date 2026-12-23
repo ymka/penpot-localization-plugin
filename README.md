@@ -4,7 +4,7 @@ A no-build Penpot plugin prototype that switches tagged design text using reusab
 
 ## Run locally
 
-You need a local copy of this repository, Python 3.9+, and a browser with access to [design.penpot.app](https://design.penpot.app). No build step or dependency installation is required. Node.js is only needed for development tests.
+You need a local copy of this repository, Python 3.14+, and a browser with access to [design.penpot.app](https://design.penpot.app). No build step or dependency installation is required. Node.js is only needed for development tests.
 
 1. Run `python3 server.py` from this repository.
 2. Open [the local manifest](http://localhost:4400/manifest.json) to check that it is served.

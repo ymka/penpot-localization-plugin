@@ -19,7 +19,7 @@ Name new branches `feat/<name>` for features, `fix/<name>` for bug fixes, and `c
 
 ## Build and test commands
 
-Requires Node.js 22+ (tests only) and Python 3.9+ (build script and dev server; CI uses Node 22 and Python 3.9 / 3.14). No package installation is needed.
+Requires Node.js 22+ (tests only) and Python 3.14+ (build script and dev server; CI uses Node 22 and Python 3.14). No package installation is needed.
 
 ```sh
 python3 scripts/build_plugin.py                              # Regenerate plugin/plugin.js from src/
@@ -47,7 +47,7 @@ Always edit adapter code in `src/`, regenerate `plugin/plugin.js` with `python3 
 ## Python server standards
 
 - Follow [PEP 8](https://peps.python.org/pep-0008/): four-space indentation, grouped imports, `snake_case` functions/variables, `PascalCase` classes, and uppercase constants. Use type hints and docstrings where they clarify contracts; avoid unrelated formatting churn.
-- Use standard-library tooling and APIs compatible with Python 3.9+. Update README, CONTRIBUTING, and CI together when changing supported versions.
+- Use standard-library tooling and APIs compatible with Python 3.14+. Update README, CONTRIBUTING, and CI together when changing supported versions.
 - Keep imports free of server startup, startup behind `if __name__ == "__main__":`, paths independent of the shell directory, and cleanup explicit through context managers. Catch expected errors at useful boundaries while preserving unexpected failures for diagnosis.
 - Preserve loopback binding, explicit public-asset serving, symlink refusal, and denial of private paths and listings. CORS is not access control. Keep request state local because the server is threaded; this server is for development only.
 
