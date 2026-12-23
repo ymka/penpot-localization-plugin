@@ -276,7 +276,7 @@ function createRtlMetadata(isValidId) {
 
 // src/direction.js
 // Direction detection, RTL metadata I/O, direction inference, and text direction planning.
-function createDirection({ isValidId, rtlMetadata, allPageShapes }) {
+function createDirection({ isValidId, isComponentMainInstance, rtlMetadata, allPageShapes }) {
   const RTL_METADATA_KEY = "localization.rtl.v1";
   const PAGE_DIRECTION_KEY = "localization.page-direction.v1";
   const RTL_BASE_LANGUAGES = new Set([
@@ -387,6 +387,7 @@ function createDirection({ isValidId, rtlMetadata, allPageShapes }) {
     if (managedDirections.size) return inferDirection(managedDirections);
     return inferDirection(layers.map(layer => {
       try {
+        if (isComponentMainInstance(layer)) return "unknown";
         const direction = layer.direction;
         const previous = inspectRtlMetadata(layer).metadata?.textStyle;
         // Language Apply can change the text on a page without mirroring its layout.
@@ -424,7 +425,13 @@ function createDirection({ isValidId, rtlMetadata, allPageShapes }) {
         let direction = isDirection(remembered) ? remembered : "unknown";
         if (remembered === "") {
           try {
-            const layers = page.proxy.findShapes({ type: "text" });
+            const layers = page.proxy.findShapes({ type: "text" }).filter(layer => {
+              try {
+                return !isComponentMainInstance(layer);
+              } catch (error) {
+                return false;
+              }
+            });
             const text = inferDirection(layers.map(layer => layer.direction));
             direction = inferDirection([text, inferLayoutDirection(layers, shapes)]);
           } catch (error) {
@@ -451,7 +458,9 @@ function createDirection({ isValidId, rtlMetadata, allPageShapes }) {
 
   function planTextDirection(pageId, layer, direction, result) {
     try {
-      if (!isValidId(layer.id)) {
+      if (isComponentMainInstance(layer)) {
+        result.mainComponentSkipped += 1;
+      } else if (!isValidId(layer.id)) {
         result.failed += 1;
       } else if (layer.direction === "mixed" || layer.align === "mixed") {
         result.skipped += 1;
@@ -504,7 +513,14 @@ function createDirection({ isValidId, rtlMetadata, allPageShapes }) {
 
 // src/layout-mirror.js
 // Layout mirroring planning and managed RTL property reads/writes.
-function createLayoutMirror({ isValidId, rtlMetadata, direction, allPageShapes, recordPageFailure }) {
+function createLayoutMirror({
+  isValidId,
+  isComponentMainInstance,
+  rtlMetadata,
+  direction,
+  allPageShapes,
+  recordPageFailure
+}) {
   const LAYOUT_FAILURE_REASONS = [
     "alignment", "constraints", "flexDirection", "margins",
     "metadata", "padding", "position", "target"
@@ -566,7 +582,9 @@ function createLayoutMirror({ isValidId, rtlMetadata, direction, allPageShapes, 
   }
 
   function isComponentManaged(shape) {
-    return typeof shape.isComponentInstance === "function" && shape.isComponentInstance();
+    return isComponentMainInstance(shape)
+      || (typeof shape.isComponentInstance === "function" && shape.isComponentInstance())
+      || (typeof shape.isComponentCopyInstance === "function" && shape.isComponentCopyInstance());
   }
 
   function layoutDepth(shape) {
@@ -618,11 +636,7 @@ function createLayoutMirror({ isValidId, rtlMetadata, direction, allPageShapes, 
     }
     if (!Array.isArray(shape.children)) return;
     for (const child of shape.children) {
-      if (!child || isComponentManaged(child)) {
-        recordLayoutSkip(result, "subtree");
-        continue;
-      }
-      if (child.grid) {
+      if (!child || isComponentMainInstance(child)) {
         recordLayoutSkip(result, "subtree");
         continue;
       }
@@ -919,10 +933,14 @@ function createRecovery({
     return pageJournal || null;
   }
 
-  function hasRecovery(fileId) {
-    const fileJournal = getFileJournal(fileId);
+  function hasRecovery(context) {
+    const fileJournal = getFileJournal(context.fileId);
     if (!fileJournal) return false;
-    return [...fileJournal.values()].some(pageJournal => pageJournal.size > 0);
+    if (context.scope === "file") {
+      return [...fileJournal.values()].some(pageJournal => pageJournal.size > 0);
+    }
+    const pageJournal = fileJournal.get(context.currentPageId);
+    return Boolean(pageJournal && pageJournal.size > 0);
   }
 
   function recordRecovery(operation, actualText) {
@@ -1174,6 +1192,11 @@ function isValidId(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 200;
 }
 
+function isComponentMainInstance(shape) {
+  return Boolean(shape && typeof shape.isComponentMainInstance === "function"
+    && shape.isComponentMainInstance());
+}
+
 function allPageShapes(page) {
   const shapes = page.findShapes();
   if (!Array.isArray(shapes)) throw new Error("Invalid shape result.");
@@ -1188,9 +1211,9 @@ function recordPageFailure(result, pageId) {
 
 const translationValidation = createTranslationValidation(PluginError);
 const rtlMetadata = createRtlMetadata(isValidId);
-const direction = createDirection({ isValidId, rtlMetadata, allPageShapes });
+const direction = createDirection({ isValidId, isComponentMainInstance, rtlMetadata, allPageShapes });
 const layoutMirror = createLayoutMirror({
-  isValidId, rtlMetadata, direction, allPageShapes, recordPageFailure
+  isValidId, isComponentMainInstance, rtlMetadata, direction, allPageShapes, recordPageFailure
 });
 const recovery = createRecovery({
   rtlMetadata, direction, layoutMirror, allPageShapes,
@@ -1323,7 +1346,7 @@ function handleRecoveryStatus(message) {
       type: replyType,
       requestId: message.requestId,
       ok: true,
-      restoreAvailable: recovery.hasRecovery(context.fileId) || state.restoreAvailable,
+      restoreAvailable: recovery.hasRecovery(context) || state.restoreAvailable,
       layoutMirrored: state.layoutMirrored,
       layoutStateComplete: state.complete,
       direction: state.direction,
@@ -1344,6 +1367,7 @@ function planApply(context, strings, language, targetDirection = null) {
     tagged: 0,
     alreadyCorrect: 0,
     skipped: 0,
+    mainComponentSkipped: 0,
     failed: 0,
     failedPages: 0,
     failedPageIds: new Set(),
@@ -1409,6 +1433,18 @@ function planApply(context, strings, language, targetDirection = null) {
       const key = name.slice("i18n.".length).trim();
       if (!key) continue;
       result.tagged += 1;
+      let inMainComponent;
+      try {
+        inMainComponent = isComponentMainInstance(layer);
+      } catch (error) {
+        result.failed += 1;
+        console.error("Cannot inspect a text layer.");
+        continue;
+      }
+      if (inMainComponent) {
+        result.mainComponentSkipped += 1;
+        continue;
+      }
       if (!Object.prototype.hasOwnProperty.call(strings, key)) {
         result.missing.add(key);
         continue;
@@ -1662,6 +1698,7 @@ async function handleApply(message) {
       changed: execution.changed,
       alreadyCorrect: plan.alreadyCorrect,
       skipped: plan.skipped,
+      mainComponentSkipped: plan.mainComponentSkipped,
       failed: plan.failed,
       failedPages: plan.failedPages,
       conflicts: execution.conflicts,
@@ -1679,7 +1716,7 @@ async function handleApply(message) {
       layoutFailed: plan.layoutFailed,
       layoutFailureReasons: plan.layoutFailureReasons,
       historyFailed: execution.historyFailed,
-      restoreAvailable: recovery.hasRecovery(context.fileId) || state.restoreAvailable,
+      restoreAvailable: recovery.hasRecovery(context) || state.restoreAvailable,
       missing: [...plan.missing].sort()
     });
   } catch (error) {
@@ -1732,7 +1769,7 @@ async function handleRestore(message) {
       failed: plan.failed,
       historyFailed: execution.historyFailed,
       restoreAvailable: plan.failedPages > 0
-        || recovery.hasRecovery(context.fileId) || state.restoreAvailable
+        || recovery.hasRecovery(context) || state.restoreAvailable
     });
   } catch (error) {
     console.error("Recovery failed.");

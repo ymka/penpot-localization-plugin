@@ -28,7 +28,7 @@ A first import with no selected language waits for a choice; if a reimport lacks
 
 Apply, direction switching, and Restore group writes into one Penpot undo step per page. In all-pages scope, the plugin opens each page it edits and returns to the starting page if context still matches. Conflicting controls stay disabled while an operation runs. Successful writes can remain after a partial failure, which the status reports.
 
-Text recovery lasts for the current plugin session and clears when the plugin closes; direction choices and style/layout baselines persist on pages and affected shapes so RTL changes stay reversible after reopening. Restore only overwrites values that still match the last plugin write, never deletes or recreates layers, and leaves externally edited, deleted/missing, or mixed-style layers unchanged with a report. Repeated language switches keep the first uninterrupted text baseline; an explicit Apply after external edits starts a new text baseline.
+Text recovery lasts for the current plugin session and clears when the plugin closes; direction choices and style/layout baselines persist on pages and affected shapes so RTL changes stay reversible after reopening. Restore availability follows the selected scope (current page vs. all pages). Restore only overwrites values that still match the last plugin write, never deletes or recreates layers, and leaves externally edited, deleted/missing, or mixed-style layers unchanged with a report. Repeated language switches keep the first uninterrupted text baseline; an explicit Apply after external edits starts a new text baseline.
 
 ### RTL text and layout
 
@@ -38,7 +38,7 @@ On pages without a chosen direction, RTL language detection is case-insensitive 
 
 When a page's direction can be inferred from explicit text directions or recorded layout mirroring, the switch button offers the reverse direction. For mixed, unknown, or incomplete scopes, a target dropdown chooses the direction to apply. If layout direction cannot be inferred, choosing either direction mirrors supported layout from its current geometry. In all-pages scope, each page uses its own starting direction.
 
-Mirroring keeps top-level boards fixed and transforms supported descendants: plain or absolute horizontal positions, left/right constraints, asymmetric padding and margins, flex row direction, and horizontal start/end alignment in column flex layouts. Artwork, glyphs, rotations, and interactions keep their orientation. Grid and component layout subtrees are skipped. Direction styling skips text layers with mixed direction/alignment or an unset direction (since Penpot cannot restore an unset direction via its setter); tagged text with an unset direction can still be translated. Unsupported layout targets, unreadable recovery metadata, external conflicts, and host-rejected properties are reported.
+Mirroring keeps top-level boards fixed and transforms supported descendants: plain or absolute horizontal positions, left/right constraints, asymmetric padding and margins, flex row direction, and horizontal start/end alignment in column flex layouts. Artwork, glyphs, rotations, and interactions keep their orientation. Component copy instances and grid boards inside supported parents have their outer placement (position, horizontal constraints, margins, and column-flex alignment) mirrored while their internal subtrees stay unchanged. Main components are left unmodified across both layout mirroring and text updates (translation apply and direction switching) so changes stay scoped to copies. Direction styling skips text layers with mixed direction/alignment or an unset direction (since Penpot cannot restore an unset direction via its setter); tagged text with an unset direction can still be translated. Unsupported layout targets, skipped component/grid internals or main components, unreadable recovery metadata, external conflicts, and host-rejected properties are reported.
 
 ## Translation JSON
 
@@ -78,7 +78,7 @@ Storage failures (cleared, denied, or full browser storage) are reported separat
 - Text layers with mixed per-character styles are skipped without changing their text; rich-text translation is not supported. Long translations, line breaks, grow settings, missing fonts, and CJK glyph coverage can affect wrapping and layout.
 - Restore does not recover layers deleted outside the plugin or values that diverged from the last plugin write, and does not recreate layers. There is no automatic rollback on partial failures; successful writes can remain.
 - UI controls lock during updates, but Penpot navigation and external edits remain outside UI locks and can cause reported apply/restore conflicts.
-- Interpolation, pluralization, machine translation, grid/component mirroring, directional-artwork flipping, font substitution, and arbitrary layout repair are not supported.
+- Interpolation, pluralization, machine translation, mirroring inside component or grid subtrees, modifying main components, directional-artwork flipping, font substitution, and arbitrary layout repair are not supported.
 
 ## Troubleshooting
 

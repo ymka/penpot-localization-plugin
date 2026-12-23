@@ -601,6 +601,7 @@
         result.alreadyCorrect,
         result.tagged,
         result.skipped,
+        result.mainComponentSkipped,
         result.failed,
         result.failedPages,
         result.conflicts,
@@ -652,9 +653,12 @@
       if (result.skipped) parts.push(direction
         ? `${result.skipped} layer(s) with mixed direction or alignment were skipped.`
         : `${result.skipped} mixed-style layer(s) skipped to preserve formatting.`);
+      if (result.mainComponentSkipped) parts.push(direction
+        ? `${result.mainComponentSkipped} text layer(s) inside main component(s) were left unchanged.`
+        : `${result.mainComponentSkipped} tagged text layer(s) inside main component(s) were left unchanged.`);
       if (!direction && result.styled) parts.push(`${result.styled} text layer(s) had RTL direction or alignment updated.`);
       if (result.styleUnsupported) parts.push(`${result.styleUnsupported} text layer(s) kept their unset direction so their original style can be preserved.`);
-      if (result.layoutSubtreesSkipped) parts.push(`${result.layoutSubtreesSkipped} component/grid layout subtree(s) were left unchanged.`);
+      if (result.layoutSubtreesSkipped) parts.push(`${result.layoutSubtreesSkipped} component/grid internal layout(s) or main component(s) were left unchanged.`);
       if (result.layoutUnsupported) parts.push(`${result.layoutUnsupported} unsupported layout target(s) were left unchanged.`);
       if (result.styleMetadataConflicts) parts.push(`${result.styleMetadataConflicts} unreadable RTL text-style metadata record(s) were left unchanged.`);
       if (result.layoutMetadataConflicts) parts.push(`${result.layoutMetadataConflicts} unreadable RTL layout metadata record(s) were left unchanged.`);
@@ -671,7 +675,8 @@
       if (result.historyFailed) parts.push("Penpot could not finish the grouped history block. Inspect undo history before continuing.");
       const blockingFailure = otherFailed > 0 || result.failedPages > 0
         || result.conflicts > 0 || result.historyFailed;
-      const warning = result.skipped > 0 || result.layoutSkipped > 0
+      const warning = result.skipped > 0 || result.mainComponentSkipped > 0
+        || result.layoutSkipped > 0
         || result.missing.length > 0 || result.styleConflicts > 0
         || result.layoutConflicts > 0 || result.styleFailed > 0 || result.styleUnsupported > 0
         || result.layoutFailed > 0;
@@ -761,7 +766,7 @@
       if (result.stylesRestored) parts.push(`Restored RTL styling on ${result.stylesRestored} text layer(s).`);
       if (result.layoutsRestored) parts.push(`Restored ${result.layoutsRestored} mirrored layout shape(s).`);
       if (result.failedPages) parts.push(`${result.failedPages} page(s) could not be processed.`);
-      if (result.layoutSubtreesSkipped) parts.push(`${result.layoutSubtreesSkipped} component/grid layout subtree(s) were left unchanged.`);
+      if (result.layoutSubtreesSkipped) parts.push(`${result.layoutSubtreesSkipped} component/grid internal layout(s) or main component(s) were left unchanged.`);
       if (result.layoutUnsupported) parts.push(`${result.layoutUnsupported} unsupported layout target(s) were left unchanged.`);
       if (result.styleMetadataConflicts) parts.push(`${result.styleMetadataConflicts} unreadable RTL text-style metadata record(s) were left unchanged.`);
       if (result.layoutMetadataConflicts) parts.push(`${result.layoutMetadataConflicts} unreadable RTL layout metadata record(s) were left unchanged.`);

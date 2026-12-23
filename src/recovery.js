@@ -30,10 +30,14 @@ function createRecovery({
     return pageJournal || null;
   }
 
-  function hasRecovery(fileId) {
-    const fileJournal = getFileJournal(fileId);
+  function hasRecovery(context) {
+    const fileJournal = getFileJournal(context.fileId);
     if (!fileJournal) return false;
-    return [...fileJournal.values()].some(pageJournal => pageJournal.size > 0);
+    if (context.scope === "file") {
+      return [...fileJournal.values()].some(pageJournal => pageJournal.size > 0);
+    }
+    const pageJournal = fileJournal.get(context.currentPageId);
+    return Boolean(pageJournal && pageJournal.size > 0);
   }
 
   function recordRecovery(operation, actualText) {

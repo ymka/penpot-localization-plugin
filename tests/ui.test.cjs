@@ -237,7 +237,7 @@ test('status ignores foreign windows and displays parent warnings as text', asyn
   const initial = status.textContent;
   const result = { type: 'localization-result', requestId: replies[0].requestId, ok: true, language: 'ES',
     changed: 1, pageCount: 1, alreadyCorrect: 0, tagged: 2,
-    missing: ['<img src=x onerror=alert(1)>'], skipped: 0, failed: 2, failedPages: 0,
+    missing: ['<img src=x onerror=alert(1)>'], skipped: 0, mainComponentSkipped: 1, failed: 2, failedPages: 0,
     conflicts: 0, styled: 0, mirrored: 0, layoutSkipped: 3, layoutUnsupported: 2,
     layoutSubtreesSkipped: 1, styleConflicts: 0, styleMetadataConflicts: 0,
     layoutConflicts: 2, layoutMetadataConflicts: 1, styleFailed: 0, styleUnsupported: 0, layoutFailed: 2,
@@ -250,7 +250,8 @@ test('status ignores foreign windows and displays parent warnings as text', asyn
   assert.equal(status.textContent, initial);
   app.events.message({ source: app.parent, data: result });
   assert.match(status.textContent, /Missing translation keys: <img/);
-  assert.match(status.textContent, /1 component\/grid layout subtree/);
+  assert.match(status.textContent, /1 tagged text layer\(s\) inside main component\(s\) were left unchanged/);
+  assert.match(status.textContent, /1 component\/grid internal layout\(s\) or main component\(s\) were left unchanged/);
   assert.match(status.textContent, /2 unsupported layout target/);
   assert.match(status.textContent, /2 layout property update\(s\) failed: constraints: 1; position: 1/);
   assert.match(status.textContent, /1 unreadable RTL layout metadata record/);
@@ -983,10 +984,14 @@ test('restore follows page and file scope while a reopened plugin has no recover
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(current.characters, 'Current original');
   assert.equal(other.characters, 'Hello');
-  assert.equal(app.elements.get('restore').disabled, false);
+  assert.equal(app.elements.get('restore').disabled, true,
+    'current-page restore disables once the active page has no remaining session text recovery');
 
   app.elements.get('scope').value = 'file';
   app.elements.get('scope').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.elements.get('restore').disabled, false,
+    'switching to file scope re-enables restore for session text recovery on other pages');
   app.elements.get('restore').listeners.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(other.characters, 'Other original');
@@ -2461,4 +2466,53 @@ test('UI and adapter translation validation limits stay aligned', () => {
     extractLimits(uiSource, 'plugin/ui.js'),
     extractLimits(adapterSource, 'src/translation-validation.js')
   );
+});
+
+test('UI reports skipped main-component text layers on Apply and direction switch and rejects missing mainComponentSkipped', async () => {
+  const copyData = new Map();
+  const mainData = new Map();
+  const copyLayer = { id: 'copy-layer', name: 'i18n.title', characters: 'Copy',
+    direction: 'ltr', align: 'left',
+    getPluginData: key => copyData.get(key) || '',
+    setPluginData: (key, value) => copyData.set(key, value),
+    isComponentInstance: () => true, isComponentMainInstance: () => false };
+  const mainLayer = { id: 'main-layer', name: 'i18n.title', characters: 'Master',
+    direction: 'ltr', align: 'left',
+    getPluginData: key => mainData.get(key) || '',
+    setPluginData: (key, value) => mainData.set(key, value),
+    isComponentInstance: () => true, isComponentMainInstance: () => true };
+  const currentPage = { findShapes: () => [copyLayer, mainLayer] };
+  const app = await ui({ EN: { title: 'Hello' } }, { currentPage });
+
+  app.elements.get('language').value = 'EN';
+  app.elements.get('language').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(copyLayer.characters, 'Hello');
+  assert.equal(mainLayer.characters, 'Master');
+  assert.equal(mainData.size, 0);
+  assert.match(app.elements.get('status').textContent,
+    /1 tagged text layer\(s\) inside main component\(s\) were left unchanged/);
+  assert.equal(app.elements.get('status').classList.contains('warning'), true);
+
+  app.elements.get('switch-direction').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(copyLayer.direction, 'rtl');
+  assert.equal(mainLayer.direction, 'ltr');
+  assert.equal(mainData.size, 0);
+  assert.match(app.elements.get('status').textContent,
+    /1 text layer\(s\) inside main component\(s\) were left unchanged/);
+  assert.equal(app.elements.get('status').classList.contains('warning'), true);
+
+  // Malformed reply missing mainComponentSkipped is rejected and restores busy state.
+  const replies = [];
+  const held = await ui(dictionary, { holdApplyReplies: replies });
+  held.elements.get('language').value = 'ES';
+  held.elements.get('language').listeners.change();
+  const malformed = { ...replies[0] };
+  delete malformed.mainComponentSkipped;
+  held.events.message({ source: held.parent, data: malformed });
+  assert.equal(held.elements.get('status').textContent,
+    'Invalid localization result. Check the design before retrying.');
+  assert.equal(held.elements.get('status').classList.contains('error'), true);
+  assert.equal(held.elements.get('language').disabled, false);
 });
