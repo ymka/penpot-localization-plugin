@@ -29,6 +29,16 @@
   };
   const MAX_BYTES = TRANSLATION_LIMITS.maxBytes;
   const MAX_ERROR_TOKEN_LENGTH = 40;
+  // Keep aligned with src/plugin.js. Bump whenever UI <-> adapter messages change incompatibly.
+  const PROTOCOL_VERSION = 1;
+  const PROTOCOL_MISMATCH_ERROR =
+    "Plugin UI and adapter versions do not match. Reopen the plugin or refresh Penpot.";
+  const REQUEST_TIMEOUTS = {
+    storage: 10000,
+    context: 10000,
+    recovery: 15000,
+    mutation: 30000
+  };
   const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
   const embedded = Boolean(window.parent && window.parent !== window);
   const textEncoder = new TextEncoder();
@@ -97,6 +107,7 @@
     ZH: "Chinese"
   };
   let loading = false;
+  let protocolMismatch = false;
   let parentOrigin = null;
   let translations = null;
   let activeImport = null;
@@ -211,6 +222,13 @@
     updateControls();
   }
 
+  function clearPendingTimer(pending) {
+    if (pending && pending.timer !== null && pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+  }
+
   function reverseDirection() {
     if (!directionContext || directionContext.incomplete) return "";
     if (directionContext.direction === "ltr") return "rtl";
@@ -281,7 +299,7 @@
 
   function updateControls() {
     const busy = isBusy();
-    const controlsDisabled = busy || !embedded;
+    const controlsDisabled = busy || !embedded || protocolMismatch;
     const hasSelection = translations && languageSelect.value && fileId;
     const needsRetry = matchesCurrentChoice(failedApply);
     fileInput.disabled = controlsDisabled;
@@ -292,7 +310,7 @@
     const reverse = reverseDirection();
     const target = reverse || directionSelect.value;
     const blockingRecovery = Boolean(pendingRecovery && !pendingRecovery.background);
-    directionStatus.textContent = !embedded ? "Direction is unavailable."
+    directionStatus.textContent = !embedded || protocolMismatch ? "Direction is unavailable."
       : blockingRecovery ? "Checking direction…"
       : directionContext?.incomplete ? "Conversion incomplete. Choose a direction to retry or reverse."
       : currentDirection === "ltr" || currentDirection === "rtl"
@@ -300,9 +318,9 @@
         : currentDirection === "mixed" ? "Mixed direction."
         : currentDirection === "unknown" ? "Unknown direction."
         : "Direction is unavailable.";
-    directionChoice.hidden = !embedded || !directionContext || Boolean(reverse);
+    directionChoice.hidden = !embedded || protocolMismatch || !directionContext || Boolean(reverse);
     directionSelect.disabled = controlsDisabled || blockingRecovery || directionChoice.hidden;
-    directionButton.hidden = !embedded || !directionContext;
+    directionButton.hidden = !embedded || protocolMismatch || !directionContext;
     directionButton.disabled = controlsDisabled || blockingRecovery || directionButton.hidden || !target;
     directionButton.textContent = target ? `Switch to ${target.toUpperCase()}` : "Switch direction";
     applyButton.disabled = controlsDisabled || !hasSelection;
@@ -378,11 +396,19 @@
 
   function requestDesignContext() {
     return new Promise((resolve, reject) => {
+      clearPendingTimer(pendingContext);
       const requestId = ++contextRequestId;
-      pendingContext = { requestId, resolve, reject };
+      const request = { requestId, resolve, reject, timer: null };
+      pendingContext = request;
       try {
         postToParent({ type: "design-context-request", requestId });
+        request.timer = setTimeout(() => {
+          if (pendingContext !== request) return;
+          pendingContext = null;
+          request.reject(new Error("Timed out checking the current design page. Try again."));
+        }, REQUEST_TIMEOUTS.context);
       } catch (error) {
+        clearPendingTimer(request);
         pendingContext = null;
         reject(new Error("Cannot capture the current design page."));
       }
@@ -392,6 +418,7 @@
   function receiveDesignContext(result) {
     if (!pendingContext || result.requestId !== pendingContext.requestId) return;
     const request = pendingContext;
+    clearPendingTimer(request);
     pendingContext = null;
     if (result.ok !== true || typeof result.fileId !== "string"
         || !result.fileId.length || result.fileId.length > 200
@@ -403,10 +430,30 @@
     request.resolve({ fileId: result.fileId, pageId: result.pageId });
   }
 
+  function handleStorageTimeout(action) {
+    if (action === "load") {
+      showStorageError("load", "Timed out waiting for Penpot to respond.");
+      setStatus("Plugin startup timed out waiting for Penpot. Reopen the plugin inside an open design file.", true);
+      setLoading(false);
+    } else if (action === "save") {
+      showStorageError("save", "Timed out saving for this design file.");
+    } else {
+      showStorageError(action, action === "forget-all"
+        ? "Timed out clearing saved files."
+        : "Timed out clearing saved file.");
+      setLoading(false);
+      if (deferredContextRefresh && fileId && !protocolMismatch) {
+        requestRecoveryStatus({ background: true });
+      }
+    }
+  }
+
   function requestStorage(action) {
-    if (!embedded) return;
+    if (!embedded || protocolMismatch) return;
+    clearPendingTimer(pendingStorage);
     const requestId = ++storageRequestId;
-    pendingStorage = { requestId, action };
+    const request = { requestId, action, timer: null };
+    pendingStorage = request;
     rememberStatus.textContent = action === "save" ? "Saving for this design file…"
       : action === "forget" ? "Forgetting saved file…"
       : action === "forget-all" ? "Forgetting all saved files…" : "Loading saved file…";
@@ -414,10 +461,17 @@
     try {
       postToParent({
         type: "saved-import-request", requestId, action, fileId,
+        ...(action === "load" ? { protocolVersion: PROTOCOL_VERSION } : {}),
         ...(action === "save" ? { record: activeImport } : {})
       }, { allowWildcard: action === "load" && parentOrigin === null });
       sent = true;
+      request.timer = setTimeout(() => {
+        if (pendingStorage !== request) return;
+        pendingStorage = null;
+        handleStorageTimeout(action);
+      }, REQUEST_TIMEOUTS.storage);
     } catch (error) {
+      clearPendingTimer(request);
       pendingStorage = null;
       showStorageError(action, "Cannot send saved file request.");
     } finally {
@@ -428,9 +482,17 @@
   function receiveSavedImport(result, origin) {
     if (!pendingStorage || result.requestId !== pendingStorage.requestId
         || result.action !== pendingStorage.action) return;
-    const action = pendingStorage.action;
+    const request = pendingStorage;
+    const action = request.action;
+    clearPendingTimer(request);
     pendingStorage = null;
     try {
+      if (action === "load" && result.protocolVersion !== PROTOCOL_VERSION) {
+        protocolMismatch = true;
+        rememberStatus.textContent = PROTOCOL_MISMATCH_ERROR;
+        setStatus(PROTOCOL_MISMATCH_ERROR, true);
+        return;
+      }
       if (typeof result.ok !== "boolean" || typeof result.fileId !== "string"
           || !result.fileId.length || result.fileId.length > 200
           || (action !== "load" && result.fileId !== fileId)) {
@@ -498,33 +560,52 @@
       showStorageError(action, error.message);
     } finally {
       if (action !== "save") setLoading(false);
-      if (action === "load" && fileId) {
+      if (action === "load" && fileId && !protocolMismatch) {
         requestRecoveryStatus();
-      } else if ((action === "forget" || action === "forget-all") && deferredContextRefresh && fileId) {
+      } else if ((action === "forget" || action === "forget-all")
+          && deferredContextRefresh && fileId && !protocolMismatch) {
         requestRecoveryStatus({ background: true });
       }
     }
   }
 
   function requestRecoveryStatus(options = {}) {
-    if (!embedded || !fileId || !parentOrigin) return;
+    if (!embedded || protocolMismatch || !fileId || !parentOrigin) return;
     deferredContextRefresh = false;
     const background = Boolean(options.background);
     if (background && pendingRecovery !== null) {
       queuedBackgroundRecovery = true;
       return;
     }
+    clearPendingTimer(pendingRecovery);
     queuedBackgroundRecovery = false;
-    pendingRecovery = { requestId: ++recoveryRequestId, scope: scopeSelect.value, background };
+    const request = {
+      requestId: ++recoveryRequestId,
+      scope: scopeSelect.value,
+      background,
+      timer: null
+    };
+    pendingRecovery = request;
     updateControls();
     try {
       postToParent({
         type: "recovery-status-request",
-        requestId: pendingRecovery.requestId,
+        requestId: request.requestId,
         fileId,
-        scope: pendingRecovery.scope
+        scope: request.scope
       });
+      request.timer = setTimeout(() => {
+        if (pendingRecovery !== request) return;
+        pendingRecovery = null;
+        queuedBackgroundRecovery = false;
+        if (!request.background) {
+          directionContext = null;
+          directionSelect.value = "";
+        }
+        updateControls();
+      }, REQUEST_TIMEOUTS.recovery);
     } catch (error) {
+      clearPendingTimer(request);
       pendingRecovery = null;
       queuedBackgroundRecovery = false;
       directionContext = null;
@@ -536,6 +617,7 @@
   function receiveRecoveryStatus(result) {
     if (!pendingRecovery || result.requestId !== pendingRecovery.requestId) return;
     const request = pendingRecovery;
+    clearPendingTimer(request);
     pendingRecovery = null;
     if (request.scope === scopeSelect.value && result.ok === true
         && typeof result.restoreAvailable === "boolean"
@@ -557,12 +639,13 @@
 
   async function importTranslations() {
     const file = fileInput.files[0];
-    if (!embedded || !file || isBusy()) return;
+    if (!embedded || protocolMismatch || !file || isBusy()) return;
     if (!fileId || !parentOrigin) {
       fileInput.value = "";
       setStatus("Cannot import translations: Open the intended design file and reopen the plugin.", true);
       return;
     }
+    clearPendingTimer(pendingStorage);
     pendingStorage = null;
     setLoading(true);
     setStatus("Checking the current design page…");
@@ -603,13 +686,15 @@
   }
 
   function applyLanguage(pageId = null) {
-    if (!embedded || isBusy() || !translations || !languageSelect.value || !fileId || !parentOrigin) return;
+    if (!embedded || protocolMismatch || isBusy() || !translations || !languageSelect.value
+        || !fileId || !parentOrigin) return;
     sendApply({ type: "apply-language", language: languageSelect.value,
       translations, ...(pageId ? { pageId } : {}) });
   }
 
   function switchDirection() {
-    if (!embedded || isBusy() || directionButton.disabled || !directionContext || !parentOrigin) return;
+    if (!embedded || protocolMismatch || isBusy() || directionButton.disabled
+        || !directionContext || !parentOrigin) return;
     const direction = reverseDirection() || directionSelect.value;
     if (direction !== "ltr" && direction !== "rtl") return;
     restoreDirectionFocus = document.activeElement === directionButton;
@@ -619,18 +704,35 @@
   }
 
   function sendApply(request) {
-    if (!embedded) return;
+    if (!embedded || protocolMismatch) return;
+    clearPendingTimer(pendingRecovery);
     pendingRecovery = null;
     queuedBackgroundRecovery = false;
     deferredContextRefresh = false;
-    pendingApply = { ...request, requestId: ++applyRequestId, fileId, scope: scopeSelect.value };
+    const payload = { ...request, requestId: ++applyRequestId, fileId, scope: scopeSelect.value };
+    const activeRequest = { ...payload, payload, timer: null };
+    pendingApply = activeRequest;
     updateControls();
     setStatus(request.direction ? `Switching text and layout to ${request.direction.toUpperCase()}…`
       : `Applying ${request.language}…`);
     try {
-      postToParent(pendingApply);
+      postToParent(payload);
+      activeRequest.timer = setTimeout(() => {
+        if (pendingApply !== activeRequest) return;
+        pendingApply = null;
+        if (!request.direction) failedApply = payload;
+        setStatus(
+          request.direction
+            ? "Timed out waiting for Penpot to switch direction. Check the design before retrying."
+            : "Timed out waiting for Penpot to apply translations. Check the design before retrying.",
+          true
+        );
+        if (embedded && fileId && parentOrigin && !protocolMismatch) requestRecoveryStatus();
+        else updateControls();
+      }, REQUEST_TIMEOUTS.mutation);
     } catch (error) {
-      if (!request.direction) failedApply = pendingApply;
+      clearPendingTimer(activeRequest);
+      if (!request.direction) failedApply = payload;
       setStatus(request.direction ? "Cannot send direction request. Try again."
         : "Cannot send localization request. Try again.", true);
       pendingApply = null;
@@ -643,11 +745,12 @@
     const request = pendingApply;
     const direction = request.direction;
     if (result.type !== (direction ? "direction-result" : "localization-result")) return;
+    clearPendingTimer(request);
     let refreshNeeded = true;
     try {
       if (typeof result.ok !== "boolean") throw new Error("Invalid localization result. Check the design before retrying.");
       if (!result.ok) {
-        if (!direction) failedApply = request;
+        if (!direction) failedApply = request.payload;
         setStatus(typeof result.error === "string" ? result.error : "Localization failed.", true);
         return;
       }
@@ -736,10 +839,10 @@
         || result.missing.length > 0 || result.styleConflicts > 0
         || result.layoutConflicts > 0 || result.styleFailed > 0 || result.styleUnsupported > 0
         || result.layoutFailed > 0;
-      if (!direction) failedApply = blockingFailure ? request : null;
+      if (!direction) failedApply = blockingFailure ? request.payload : null;
       setStatus(parts.join("\n"), blockingFailure ? "error" : warning ? "warning" : "normal");
     } catch (error) {
-      if (!direction) failedApply = request;
+      if (!direction) failedApply = request.payload;
       setStatus(error.message, true);
     } finally {
       pendingApply = null;
@@ -749,23 +852,33 @@
   }
 
   function restoreLocalization() {
-    if (!embedded || isBusy() || !fileId || !parentOrigin || !restoreAvailable) return;
+    if (!embedded || protocolMismatch || isBusy() || !fileId || !parentOrigin || !restoreAvailable) return;
+    clearPendingTimer(pendingRecovery);
     pendingRecovery = null;
     queuedBackgroundRecovery = false;
     deferredContextRefresh = false;
-    pendingRestore = { requestId: ++restoreRequestId, scope: scopeSelect.value };
+    const activeRequest = { requestId: ++restoreRequestId, scope: scopeSelect.value, timer: null };
+    pendingRestore = activeRequest;
     updateControls();
     setStatus("Restoring eligible text, RTL styles, and mirrored layout…");
     let sent = false;
     try {
       postToParent({
         type: "restore-localization",
-        requestId: pendingRestore.requestId,
+        requestId: activeRequest.requestId,
         fileId,
-        scope: pendingRestore.scope
+        scope: activeRequest.scope
       });
       sent = true;
+      activeRequest.timer = setTimeout(() => {
+        if (pendingRestore !== activeRequest) return;
+        pendingRestore = null;
+        setStatus("Timed out waiting for Penpot to restore. Check the design before retrying.", true);
+        if (embedded && fileId && parentOrigin && !protocolMismatch) requestRecoveryStatus();
+        else updateControls();
+      }, REQUEST_TIMEOUTS.mutation);
     } catch (error) {
+      clearPendingTimer(activeRequest);
       setStatus("Cannot send restore request. Try again.", true);
     } finally {
       if (!sent) {
@@ -778,6 +891,7 @@
   function receiveRestoreResult(result) {
     if (!pendingRestore || result.requestId !== pendingRestore.requestId) return;
     const request = pendingRestore;
+    clearPendingTimer(request);
     let refreshNeeded = true;
     try {
       if (typeof result.ok !== "boolean") {
@@ -857,7 +971,7 @@
   }
 
   languageSelect.addEventListener("change", () => {
-    if (!embedded || isBusy() || !activeImport) return;
+    if (!embedded || protocolMismatch || isBusy() || !activeImport) return;
     activeImport = { ...activeImport, language: languageSelect.value };
     updateControls();
     requestStorage("save");
@@ -877,17 +991,17 @@
   directionSelect.addEventListener("change", updateControls);
   directionButton.addEventListener("click", switchDirection);
   forgetButton.addEventListener("click", () => {
-    if (!embedded || isBusy() || !fileId || !parentOrigin) return;
+    if (!embedded || protocolMismatch || isBusy() || !fileId || !parentOrigin) return;
     setLoading(true);
     requestStorage("forget");
   });
   forgetAllButton.addEventListener("click", () => {
-    if (!embedded || isBusy() || !fileId || !parentOrigin) return;
+    if (!embedded || protocolMismatch || isBusy() || !fileId || !parentOrigin) return;
     setLoading(true);
     requestStorage("forget-all");
   });
   scopeSelect.addEventListener("change", () => {
-    if (!embedded || isBusy()) return;
+    if (!embedded || protocolMismatch || isBusy()) return;
     directionContext = null;
     directionSelect.value = "";
     requestRecoveryStatus();
@@ -896,7 +1010,7 @@
     else setStatus("Scope changed. Apply the selected language to this scope.");
   });
   chooseFileButton.addEventListener("click", () => {
-    if (!embedded || isBusy()) return;
+    if (!embedded || protocolMismatch || isBusy()) return;
     // The active filename is shown separately, so allow reselecting the same file.
     fileInput.value = "";
     fileInput.click();
@@ -904,7 +1018,7 @@
   fileInput.addEventListener("change", importTranslations);
 
   window.addEventListener("message", (event) => {
-    if (!embedded || event.source !== window.parent) return;
+    if (!embedded || protocolMismatch || event.source !== window.parent) return;
     const origin = event.origin;
     if (parentOrigin !== null) {
       if (origin !== parentOrigin) return;

@@ -87,6 +87,7 @@ Storage failures (cleared, denied, or full browser storage) are reported separat
 - **Missing keys or no layers updated:** compare reported keys with the selected language map, check text-layer names and scope, and reselect the JSON file after saving changes. Status distinguishes already-matching text, missing keys, and failed updates.
 - **404 at `/` or `/translations.json`:** expected. Install through `/manifest.json` and import translations through the plugin's file picker.
 - **Standalone browser error on `index.html`:** expected. Opening `index.html` directly outside Penpot is rejected; install via `manifest.json` and launch the plugin inside Penpot.
+- **Timeout or version-mismatch error:** if Penpot does not respond before a request times out, controls unlock with an error message; check the design before retrying an apply, direction switch, or restore. If you see a version-mismatch error after updating a hosted plugin, reopen the plugin or refresh Penpot so the browser loads matching `ui.js` and `plugin.js` files.
 
 ## Hosting
 
@@ -102,7 +103,9 @@ Configure your static host (for example CloudFront/S3, Cloudflare Pages, or ngin
 | `Referrer-Policy` | `no-referrer` | Prevents sending referrer URLs on plugin requests (reinforcing `<meta name="referrer">` in `index.html`). |
 | `Content-Security-Policy` | `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors https://design.penpot.app;` | Enforces zero-network, no-inline-script/style execution and restricts which Penpot origin may frame `index.html`. |
 | `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` | Keeps plugin assets on HTTPS once visited (enable `includeSubDomains` only if all subdomains serve HTTPS). |
-| `Cache-Control` | `no-cache` (with `ETag` or `Last-Modified`) | Revalidates unhashed asset filenames (`manifest.json`, `plugin.js`, `index.html`, `ui.css`, `ui.js`) so updates do not serve mismatched UI and adapter versions. |
+| `Cache-Control` | `no-cache` (with `ETag` or `Last-Modified`) | Revalidates unhashed asset filenames (`manifest.json`, `plugin.js`, `index.html`, `ui.css`, `ui.js`) so updates do not serve mismatched UI and adapter versions (alternatively, deploy each release under a new versioned directory path). |
+
+If a CDN or browser cache ever pairs an outdated `ui.js` with a newer `plugin.js` (or vice versa) across an incompatible protocol update, the startup `protocolVersion` handshake blocks storage reads and design writes with a version-mismatch error instead of mutating the design.
 
 `plugin/index.html` also includes a matching document `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`) as a defense-in-depth fallback. Because browsers ignore `frame-ancestors` inside `<meta>` tags, framing restrictions must be configured via the HTTP `Content-Security-Policy` header (at minimum on `index.html`, or on all plugin responses).
 

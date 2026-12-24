@@ -21,14 +21,50 @@ const STORAGE_LIMITS = {
 
 function createTranslationValidation(ErrorType = Error) {
   const MAX_BYTES = TRANSLATION_LIMITS.maxBytes;
-  const textEncoder = new TextEncoder();
+  let textEncoder = null;
+  if (typeof TextEncoder === "function") {
+    try {
+      const candidate = new TextEncoder();
+      if (candidate && typeof candidate.encode === "function") {
+        textEncoder = candidate;
+      }
+    } catch (error) {
+      textEncoder = null;
+    }
+  }
 
   function hasOwn(object, key) {
     return Object.prototype.hasOwnProperty.call(object, key);
   }
 
+  function utf8ByteLengthFallback(value) {
+    let bytes = 0;
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code <= 0x7f) {
+        bytes += 1;
+      } else if (code <= 0x7ff) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+        const next = value.charCodeAt(index + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          index += 1;
+        } else {
+          // Lone high surrogate encodes as U+FFFD (3 bytes in UTF-8).
+          bytes += 3;
+        }
+      } else {
+        // BMP >= 0x800 or lone surrogate (U+FFFD) encodes as 3 bytes in UTF-8.
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
   function utf8ByteLength(value) {
-    return textEncoder.encode(value).length;
+    if (textEncoder) return textEncoder.encode(value).length;
+    return utf8ByteLengthFallback(value);
   }
 
   function isValidTimestamp(value) {

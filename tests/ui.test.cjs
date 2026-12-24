@@ -196,6 +196,11 @@ async function ui(data, options = {}) {
     windowObject.parent = windowObject;
     windowObject.postMessage = parent.postMessage;
   }
+  const defaultUiSetTimeout = (fn, delay) => {
+    const timer = setTimeout(fn, delay);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    return timer;
+  };
   const context = vm.createContext({
     document,
     parent: windowObject.parent,
@@ -204,6 +209,8 @@ async function ui(data, options = {}) {
     Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
     TextEncoder: options.uiTextEncoder || TextEncoder,
     TextDecoder: options.uiTextDecoder || TextDecoder,
+    setTimeout: options.uiSetTimeout || defaultUiSetTimeout,
+    clearTimeout: options.uiClearTimeout || clearTimeout,
     fetch: () => { throw new Error("Unexpected network request"); }
   });
   if (options.beforeUiRun) options.beforeUiRun(context);
@@ -1923,7 +1930,8 @@ test('importing after a failed startup load rejects cleanly without half-loaded 
   noFileId.events.message({
     source: noFileId.parent,
     origin: noFileId.parentOrigin,
-    data: { type: 'saved-import-result', requestId: replies[0].requestId, action: 'load', ok: false,
+    data: { type: 'saved-import-result', requestId: replies[0].requestId, action: 'load',
+      protocolVersion: 1, ok: false,
       error: 'Open the intended design file and reopen the plugin.' }
   });
   let secondReads = 0;
@@ -2229,6 +2237,11 @@ test('shipped plugin/ui.js runs in strict mode without leaking top-level globals
     });
   }
   const parent = { postMessage() {} };
+  const unrefTimeout = (fn, delay) => {
+    const timer = setTimeout(fn, delay);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    return timer;
+  };
   const initialGlobals = {
     document: { activeElement: null, getElementById: id => elements.get(id) },
     parent,
@@ -2236,7 +2249,9 @@ test('shipped plugin/ui.js runs in strict mode without leaking top-level globals
     URL,
     Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
     TextEncoder,
-    TextDecoder
+    TextDecoder,
+    setTimeout: unrefTimeout,
+    clearTimeout
   };
   const expectedKeys = Object.getOwnPropertyNames(initialGlobals).sort();
   const context = vm.createContext(initialGlobals);
@@ -2263,7 +2278,9 @@ test('shipped plugin/ui.js runs in strict mode without leaking top-level globals
     URL,
     Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
     TextEncoder,
-    TextDecoder
+    TextDecoder,
+    setTimeout: unrefTimeout,
+    clearTimeout
   });
   assert.throws(
     () => vm.runInContext(uiCode, strictContext, { filename: scriptSource }),
@@ -2779,7 +2796,8 @@ test('failed storage load with valid fileId still pins parentOrigin; missing fil
   noFile.events.message({
     source: noFile.parent,
     origin: 'https://design.penpot.app',
-    data: { type: 'saved-import-result', requestId: replies[0].requestId, action: 'load', ok: false, fileId: null }
+    data: { type: 'saved-import-result', requestId: replies[0].requestId, action: 'load',
+      protocolVersion: 1, ok: false, fileId: null }
   });
   await importFile(noFile, '{"EN":{"title":"Hello"}}');
   assert.equal(noFile.postedMessages.length, 1);
@@ -2877,4 +2895,279 @@ test('Forget all saved files clears every design file copy, preserves unrelated 
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(Array.from(storage.entries()), [['unrelated.key', 'keep']]);
   assert.equal(retryApp.elements.get('language').disabled, true);
+});
+
+function createFakeClock() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimeout(fn, delay = 0) {
+      const id = nextId++;
+      timers.set(id, { id, fn, delay, runAt: now + Math.max(0, Number(delay) || 0) });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    advance(ms) {
+      const target = now + ms;
+      while (true) {
+        let next = null;
+        for (const timer of timers.values()) {
+          if (timer.runAt <= target && (!next || timer.runAt < next.runAt || (timer.runAt === next.runAt && timer.id < next.id))) {
+            next = timer;
+          }
+        }
+        if (!next) break;
+        timers.delete(next.id);
+        now = next.runAt;
+        next.fn();
+      }
+      now = target;
+    },
+    pendingCount() {
+      return timers.size;
+    }
+  };
+}
+
+test('UI and adapter PROTOCOL_VERSION stay aligned and mismatched handshake blocks mutations cleanly', async () => {
+  const uiSource = readFileSync(path.join(pluginDirectory, scriptSource), 'utf8');
+  const adapterSource = readFileSync(path.join(__dirname, '..', 'src', 'plugin.js'), 'utf8');
+  const uiVersion = uiSource.match(/const PROTOCOL_VERSION = (\d+);/)?.[1];
+  const adapterVersion = adapterSource.match(/const PROTOCOL_VERSION = (\d+);/)?.[1];
+  assert.ok(uiVersion, 'PROTOCOL_VERSION must be declared in plugin/ui.js');
+  assert.equal(uiVersion, adapterVersion, 'UI and adapter PROTOCOL_VERSION must match');
+
+  for (const badReply of [
+    // Simulates an older cached plugin.js replying without protocolVersion.
+    { type: 'saved-import-result', action: 'load', ok: true, fileId: 'file-a', record: null },
+    // Simulates a newer plugin.js replying with an incompatible protocolVersion.
+    { type: 'saved-import-result', action: 'load', ok: false, protocolVersion: 99, error: 'Mismatch' }
+  ]) {
+    const replies = [];
+    const clock = createFakeClock();
+    const app = await ui(undefined, {
+      holdReplies: replies,
+      uiSetTimeout: clock.setTimeout,
+      uiClearTimeout: clock.clearTimeout
+    });
+    assert.equal(app.storageRequests[0].protocolVersion, Number(uiVersion));
+    assert.equal(clock.pendingCount(), 1);
+
+    app.events.message({
+      source: app.parent,
+      origin: app.parentOrigin,
+      data: { ...badReply, requestId: replies[0].requestId }
+    });
+    assert.equal(clock.pendingCount(), 0, 'handshake reply should cancel startup timeout');
+    assert.match(app.elements.get('status').textContent, /versions do not match/i);
+    assert.equal(app.elements.get('status').classList.contains('error'), true);
+    assert.match(app.elements.get('remember-status').textContent, /versions do not match/i);
+    assert.equal(app.elements.get('direction-status').textContent, 'Direction is unavailable.');
+    for (const id of ['translation-file', 'choose-file', 'language', 'scope', 'apply',
+      'restore', 'forget', 'forget-all', 'switch-direction', 'target-direction']) {
+      assert.equal(app.elements.get(id).disabled, true, `${id} must stay disabled on version mismatch`);
+    }
+    assert.equal(app.postedMessages.length, 1, 'no recovery or mutation messages may be sent after mismatch');
+
+    // Attempting to import or send messages afterward does nothing.
+    await importFile(app, '{"EN":{"title":"Hello"}}');
+    assert.equal(app.postedMessages.length, 1);
+    assert.equal(app.messages.length, 0);
+  }
+});
+
+test('UI request timeouts release busy state for startup, storage, context, apply, direction, restore, and recovery, and ignore late replies', async () => {
+  // 1. Startup load timeout releases busy state, surfaces error, and ignores late replies.
+  {
+    const clock = createFakeClock();
+    const replies = [];
+    const app = await ui(undefined, {
+      holdReplies: replies,
+      uiSetTimeout: clock.setTimeout,
+      uiClearTimeout: clock.clearTimeout
+    });
+    assert.equal(app.elements.get('translation-file').disabled, true);
+    assert.match(app.elements.get('remember-status').textContent, /Loading saved file/);
+
+    clock.advance(9999);
+    assert.equal(app.elements.get('translation-file').disabled, true);
+    clock.advance(1);
+    assert.equal(app.elements.get('translation-file').disabled, false);
+    assert.equal(app.elements.get('apply').disabled, true);
+    assert.match(app.elements.get('remember-status').textContent, /Timed out waiting for Penpot/i);
+    assert.match(app.elements.get('status').textContent, /startup timed out/i);
+    assert.equal(app.elements.get('status').classList.contains('error'), true);
+    assert.equal(app.elements.get('direction-status').textContent, 'Direction is unavailable.');
+
+    // Late startup reply is ignored.
+    app.events.message({ source: app.parent, origin: app.parentOrigin, data: replies[0] });
+    assert.equal(app.recoveryRequests.length, 0);
+    assert.equal(app.elements.get('forget').disabled, true);
+  }
+
+  // 2. Context capture timeout aborts import cleanly, preserves prior dictionary, and ignores late context reply.
+  {
+    const clock = createFakeClock();
+    const contextReplies = [];
+    const app = await ui(undefined, {
+      holdContextReplies: contextReplies,
+      uiSetTimeout: clock.setTimeout,
+      uiClearTimeout: clock.clearTimeout
+    });
+    assert.equal(clock.pendingCount(), 0, 'normal startup and recovery clear all timers');
+
+    const pendingImport = importFile(app, '{"EN":{"title":"Hello"}}');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(contextReplies.length, 1);
+    assert.equal(app.elements.get('choose-file').disabled, true);
+    clock.advance(10000);
+    await pendingImport;
+
+    assert.equal(app.elements.get('choose-file').disabled, false);
+    assert.equal(app.elements.get('translation-file').value, '');
+    assert.match(app.elements.get('status').textContent, /Cannot import translations:.*Timed out checking the current design page/i);
+    assert.equal(app.elements.get('status').classList.contains('error'), true);
+    // Late context reply has no effect.
+    app.events.message({ source: app.parent, origin: app.parentOrigin, data: contextReplies[0] });
+    assert.equal(app.elements.get('language').disabled, true);
+  }
+
+  // 3. Apply, direction switch, restore, storage (save/forget), and recovery timeouts all recover cleanly.
+  {
+    const clock = createFakeClock();
+    const applyReplies = [];
+    const directionReplies = [];
+    const restoreReplies = [];
+    const recoveryReplies = [];
+    const storageReplies = [];
+    const layer = { id: 'layer-1', name: 'i18n.title', characters: 'Original', direction: 'ltr', align: 'left' };
+    const options = {
+      currentPage: { id: 'page-1', findShapes: () => [layer] },
+      uiSetTimeout: clock.setTimeout,
+      uiClearTimeout: clock.clearTimeout
+    };
+    const app = await ui({ EN: { title: 'Hello' }, ES: { title: 'Hola' } }, options);
+    assert.equal(clock.pendingCount(), 0, 'completed import clears all timers');
+
+    // First apply once normally so Apply button is enabled and Restore is available.
+    app.elements.get('language').value = 'EN';
+    app.elements.get('language').listeners.change();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(clock.pendingCount(), 0);
+    assert.equal(app.elements.get('apply').disabled, false);
+    assert.equal(app.elements.get('restore').disabled, false);
+
+    // Background recovery timeout preserves existing directionContext and unblocks later probes.
+    options.holdRecoveryReplies = recoveryReplies;
+    app.events.message({
+      source: app.parent,
+      origin: app.parentOrigin,
+      data: { type: 'design-context-changed', reason: 'contentsave' }
+    });
+    assert.equal(recoveryReplies.length, 1);
+    assert.equal(app.elements.get('direction-status').textContent, 'Direction: LTR');
+    clock.advance(15000);
+    assert.equal(app.elements.get('direction-status').textContent, 'Direction: LTR');
+    assert.equal(clock.pendingCount(), 0);
+    recoveryReplies.length = 0;
+
+    // Apply timeout -> releases busy state, marks Try again, restores focus, ignores late reply.
+    options.holdApplyReplies = applyReplies;
+    app.elements.get('apply').focus();
+    app.elements.get('apply').listeners.click();
+    assert.equal(app.elements.get('apply').textContent, 'Applying…');
+    assert.equal(app.elements.get('language').disabled, true);
+    clock.advance(29999);
+    assert.equal(app.elements.get('language').disabled, true);
+    clock.advance(1);
+    assert.equal(app.elements.get('language').disabled, false);
+    assert.equal(app.elements.get('apply').disabled, false);
+    assert.equal(app.elements.get('apply').textContent, 'Try again');
+    assert.equal(app.document.activeElement, app.elements.get('apply'));
+    assert.match(app.elements.get('status').textContent, /Timed out waiting for Penpot to apply translations/i);
+    assert.equal(app.elements.get('status').classList.contains('error'), true);
+
+    // Late apply reply is ignored.
+    const timedOutApplyStatus = app.elements.get('status').textContent;
+    app.events.message({ source: app.parent, origin: app.parentOrigin, data: applyReplies.shift() });
+    assert.equal(app.elements.get('status').textContent, timedOutApplyStatus);
+
+    // The recovery probe triggered on apply timeout also times out after 15s instead of hanging on "Checking direction…".
+    assert.equal(app.elements.get('direction-status').textContent, 'Checking direction…');
+    assert.equal(recoveryReplies.length, 1);
+    clock.advance(15000);
+    assert.equal(app.elements.get('direction-status').textContent, 'Direction is unavailable.');
+    assert.equal(clock.pendingCount(), 0);
+
+    // Deliver a fresh recovery reply via scope change so direction controls and Restore are enabled.
+    options.holdRecoveryReplies = null;
+    app.elements.get('scope').value = 'file';
+    app.elements.get('scope').listeners.change();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.elements.get('switch-direction').disabled, false);
+    assert.equal(app.elements.get('restore').disabled, false);
+
+    // Direction switch timeout -> releases busy state, surfaces error, ignores late reply.
+    options.holdDirectionReplies = directionReplies;
+    app.elements.get('switch-direction').listeners.click();
+    assert.equal(app.elements.get('scope').disabled, true);
+    clock.advance(30000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.elements.get('scope').disabled, false);
+    assert.match(app.elements.get('status').textContent, /Timed out waiting for Penpot to switch direction/i);
+    const timedOutDirStatus = app.elements.get('status').textContent;
+    app.events.message({ source: app.parent, origin: app.parentOrigin, data: directionReplies.shift() });
+    assert.equal(app.elements.get('status').textContent, timedOutDirStatus);
+
+    // Restore timeout -> releases busy state, restores button text and focus, ignores late reply.
+    options.holdRestoreReplies = restoreReplies;
+    app.elements.get('restore').focus();
+    app.elements.get('restore').listeners.click();
+    assert.equal(app.elements.get('restore').textContent, 'Restoring…');
+    assert.equal(app.elements.get('scope').disabled, true);
+    clock.advance(30000);
+    assert.equal(app.elements.get('scope').disabled, false);
+    assert.equal(app.elements.get('restore').textContent, 'Restore all pages');
+    assert.equal(app.document.activeElement, app.elements.get('restore'));
+    assert.match(app.elements.get('status').textContent, /Timed out waiting for Penpot to restore/i);
+    await new Promise(resolve => setImmediate(resolve));
+    const timedOutRestoreStatus = app.elements.get('status').textContent;
+    app.events.message({ source: app.parent, origin: app.parentOrigin, data: restoreReplies.shift() });
+    assert.equal(app.elements.get('status').textContent, timedOutRestoreStatus);
+
+    // Forget and forget-all timeouts -> release loading lock and keep active dictionary intact for retry.
+    options.holdReplies = storageReplies;
+    app.elements.get('forget').listeners.click();
+    assert.equal(app.elements.get('forget').disabled, true);
+    assert.equal(app.elements.get('scope').disabled, true);
+    clock.advance(10000);
+    assert.equal(app.elements.get('forget').disabled, false);
+    assert.equal(app.elements.get('scope').disabled, false);
+    assert.equal(app.elements.get('language').value, 'EN');
+    assert.match(app.elements.get('remember-status').textContent, /Timed out clearing saved file/i);
+    app.events.message({ source: app.parent, origin: app.parentOrigin, data: storageReplies.shift() });
+    assert.equal(app.elements.get('language').value, 'EN');
+
+    app.elements.get('forget-all').listeners.click();
+    assert.equal(app.elements.get('forget-all').disabled, true);
+    clock.advance(10000);
+    assert.equal(app.elements.get('forget-all').disabled, false);
+    assert.match(app.elements.get('remember-status').textContent, /Timed out clearing saved files/i);
+    app.events.message({ source: app.parent, origin: app.parentOrigin, data: storageReplies.shift() });
+    assert.equal(app.elements.get('language').value, 'EN');
+
+    // Save timeout -> reports error without blocking active translations.
+    options.holdApplyReplies = null;
+    app.elements.get('language').value = 'ES';
+    app.elements.get('language').listeners.change();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.elements.get('remember-status').textContent, /Saving/);
+    clock.advance(10000);
+    assert.match(app.elements.get('remember-status').textContent, /Timed out saving for this design file/i);
+    assert.equal(app.elements.get('language').disabled, false);
+    assert.equal(clock.pendingCount(), 0);
+  }
 });
