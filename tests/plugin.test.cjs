@@ -62,6 +62,7 @@ function runtime(pages = [page()], overrides = {}) {
     setTimeout: customSetTimeout = setTimeout,
     clearTimeout: customClearTimeout = clearTimeout,
     TextEncoder: customTextEncoder = TextEncoder,
+    setupPenpot,
     ...penpotOverrides
   } = overrides;
   const penpot = {
@@ -76,6 +77,7 @@ function runtime(pages = [page()], overrides = {}) {
       sendMessage: msg => messages.push(JSON.parse(JSON.stringify(msg))) },
     ...penpotOverrides
   };
+  if (setupPenpot) setupPenpot(penpot);
   vm.runInNewContext(code, { penpot, TextEncoder: customTextEncoder, setTimeout: customSetTimeout,
     clearTimeout: customClearTimeout, console: { error: (...args) => errors.push(args) } });
   function request(message) {
@@ -3336,4 +3338,113 @@ test('recovery-status-request is rejected while a multi-page mutation is pending
   assert.equal(afterReply.direction, 'rtl');
   assert.equal(afterReply.layoutStateComplete, true);
   assert.equal(afterReply.restoreAvailable, true);
+});
+
+test('adapter passes valid penpot.theme on open and load, and forwards validated themechange events', async () => {
+  // 1. Valid light/dark themes append ?theme= on penpot.ui.open and appear on saved-import load.
+  for (const theme of ['dark', 'light']) {
+    const storage = new Map();
+    const app = runtime([page()], {
+      theme,
+      localStorage: {
+        getItem: key => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, value),
+        removeItem: key => storage.delete(key),
+        getKeys: () => Array.from(storage.keys())
+      }
+    });
+    assert.equal(app.opened[0][1], `index.html?theme=${theme}`);
+    app.send({ type: 'saved-import-request', requestId: 1, action: 'load', protocolVersion: 1 });
+    const loadReply = app.messages.at(-1);
+    assert.equal(loadReply.ok, true);
+    assert.equal(loadReply.theme, theme);
+  }
+
+  // 2. Absent, invalid, or throwing penpot.theme falls back cleanly to index.html and omits theme.
+  for (const overrides of [
+    {},
+    { theme: 'system' },
+    { theme: 42 },
+    {
+      setupPenpot(penpot) {
+        Object.defineProperty(penpot, 'theme', {
+          enumerable: true,
+          get() { throw new Error('theme unavailable'); }
+        });
+      }
+    }
+  ]) {
+    const storage = new Map();
+    const app = runtime([page()], {
+      ...overrides,
+      localStorage: {
+        getItem: key => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, value),
+        removeItem: key => storage.delete(key),
+        getKeys: () => Array.from(storage.keys())
+      }
+    });
+    assert.equal(app.opened[0][1], 'index.html');
+    app.send({ type: 'saved-import-request', requestId: 1, action: 'load', protocolVersion: 1 });
+    const loadReply = app.messages.at(-1);
+    assert.equal(loadReply.ok, true);
+    assert.equal('theme' in loadReply, false);
+  }
+
+  // 3. themechange forwards valid values, ignores invalid ones, and works during pending mutations.
+  let finishNavigation;
+  const pages = [page(rtlText()), page(rtlText())];
+  const app = runtime(pages, {
+    theme: 'dark',
+    openPage(id) {
+      return new Promise(resolve => {
+        finishNavigation = () => {
+          app.penpot.currentPage = pages.find(candidate => candidate.id === id);
+          resolve();
+        };
+      });
+    }
+  });
+  assert.equal(typeof app.penpotEvents.themechange, 'function');
+  const pending = app.switchDirection('rtl', { scope: 'file' });
+  app.penpotEvents.themechange('light');
+  app.penpotEvents.themechange('system');
+  app.penpotEvents.themechange(null);
+  app.penpotEvents.themechange(123);
+  app.penpotEvents.themechange('dark');
+  assert.deepEqual(
+    app.messages.filter(message => message.type === 'theme-changed'),
+    [
+      { type: 'theme-changed', theme: 'light' },
+      { type: 'theme-changed', theme: 'dark' }
+    ]
+  );
+  finishNavigation();
+  await new Promise(resolve => setImmediate(resolve));
+  finishNavigation();
+  await pending;
+
+  // 4. Protocol mismatch suppresses theme on load reply and subsequent themechange emissions.
+  const mismatchApp = runtime([page()], { theme: 'dark' });
+  mismatchApp.send({ type: 'saved-import-request', requestId: 1, action: 'load', protocolVersion: 999 });
+  assert.equal(mismatchApp.messages.at(-1).ok, false);
+  assert.equal('theme' in mismatchApp.messages.at(-1), false);
+  const countBefore = mismatchApp.messages.length;
+  mismatchApp.penpotEvents.themechange('light');
+  assert.equal(mismatchApp.messages.length, countBefore);
+
+  // 5. Teardown sendMessage error during themechange is caught without throwing.
+  let throwOnSend = false;
+  const teardownApp = runtime([page()], {
+    theme: 'dark',
+    ui: {
+      open() {},
+      onMessage() {},
+      sendMessage() {
+        if (throwOnSend) throw new Error('UI frame closed');
+      }
+    }
+  });
+  throwOnSend = true;
+  assert.doesNotThrow(() => teardownApp.penpotEvents.themechange('light'));
 });

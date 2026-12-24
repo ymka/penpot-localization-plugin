@@ -67,6 +67,12 @@ class ServerTests(unittest.TestCase):
                 self.assertIn(b"Referrer-Policy: no-referrer", headers)
                 self.assertIn(b"X-Content-Type-Options: nosniff", headers)
                 self.assertEqual(body, (plugin_directory / asset).read_bytes())
+        for query in ("theme=dark", "theme=light"):
+            with self.subTest(query=query):
+                headers, body = request(f"/index.html?{query}")
+                self.assertIn(b"200 OK", headers)
+                self.assertIn(b"Content-type: text/html; charset=utf-8", headers)
+                self.assertEqual(body, (plugin_directory / "index.html").read_bytes())
 
     def test_explicit_mime_types_override_platform_mimetypes(self):
         with ExitStack() as stack:

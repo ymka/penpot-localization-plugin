@@ -247,6 +247,35 @@
     return value === "ltr" || value === "rtl" || value === "mixed" || value === "unknown";
   }
 
+  function isValidTheme(value) {
+    return value === "light" || value === "dark";
+  }
+
+  function applyTheme(theme) {
+    if (!isValidTheme(theme)) return false;
+    const root = document.documentElement;
+    if (root && root.dataset) {
+      root.dataset.theme = theme;
+      return true;
+    }
+    if (root && typeof root.setAttribute === "function") {
+      root.setAttribute("data-theme", theme);
+      return true;
+    }
+    return false;
+  }
+
+  function readInitialTheme() {
+    try {
+      const search = typeof window.location?.search === "string" ? window.location.search : "";
+      if (!search) return null;
+      const theme = new URLSearchParams(search).get("theme");
+      return isValidTheme(theme) ? theme : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
   function isValidPageId(value) {
     return typeof value === "string" && value.length > 0 && value.length <= 200;
   }
@@ -508,6 +537,7 @@
           parentOrigin = origin;
         }
         fileId = result.fileId;
+        if (isValidTheme(result.theme)) applyTheme(result.theme);
       }
       if (!result.ok) throw new Error("Saved file storage is unavailable or contains invalid data.");
       if (action === "load") {
@@ -1045,6 +1075,10 @@
       return;
     }
     if (parentOrigin === null) return;
+    if (result && result.type === "theme-changed") {
+      applyTheme(result.theme);
+      return;
+    }
     if (result && result.type === "design-context-result") {
       receiveDesignContext(result);
       return;
@@ -1068,6 +1102,8 @@
       receiveLocalizationResult(result);
     }
   });
+
+  applyTheme(readInitialTheme());
 
   if (!embedded) {
     rememberStatus.textContent = "Saved files are only available inside Penpot.";

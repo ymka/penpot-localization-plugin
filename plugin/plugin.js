@@ -1368,7 +1368,24 @@ function createRecovery({
  * Text layers to localize must be named i18n.<translation-key>.
  */
 
-penpot.ui.open("Penpot Localization", "index.html", { width: 360, height: 700 });
+function isValidTheme(value) {
+  return value === "light" || value === "dark";
+}
+
+function readPenpotTheme() {
+  try {
+    return isValidTheme(penpot.theme) ? penpot.theme : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+const initialTheme = readPenpotTheme();
+penpot.ui.open(
+  "Penpot Localization",
+  initialTheme ? `index.html?theme=${initialTheme}` : "index.html",
+  { width: 360, height: 700 }
+);
 
 // Keep aligned with plugin/ui.js. Bump whenever UI <-> adapter messages change incompatibly.
 const PROTOCOL_VERSION = 1;
@@ -1588,6 +1605,8 @@ function handleSavedImport(message) {
       return;
     }
     protocolRejected = false;
+    const theme = readPenpotTheme();
+    if (theme) reply.theme = theme;
   } else if (hasProtocolMismatch(message)) {
     reply.ok = false;
     reply.error = PROTOCOL_MISMATCH_ERROR;
@@ -2270,10 +2289,21 @@ function scheduleContextRefresh(reason) {
   });
 }
 
+function emitThemeChanged(theme) {
+  if (protocolRejected || !isValidTheme(theme)) return false;
+  try {
+    penpot.ui.sendMessage({ type: "theme-changed", theme });
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
 // The UI refreshes scope status without sending host proxies across the bridge.
 if (typeof penpot.on === "function") {
   penpot.on("pagechange", () => scheduleContextRefresh("navigation"));
   penpot.on("filechange", () => scheduleContextRefresh("navigation"));
   penpot.on("contentsave", () => scheduleContextRefresh("contentsave"));
+  penpot.on("themechange", (theme) => emitThemeChanged(theme));
 }
 })();
