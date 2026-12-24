@@ -11,6 +11,7 @@
   const applyButton = document.getElementById("apply");
   const restoreButton = document.getElementById("restore");
   const forgetButton = document.getElementById("forget");
+  const forgetAllButton = document.getElementById("forget-all");
   const directionStatus = document.getElementById("direction-status");
   const directionChoice = document.getElementById("direction-choice");
   const directionSelect = document.getElementById("target-direction");
@@ -311,6 +312,7 @@
     restoreButton.textContent = pendingRestore ? "Restoring…"
       : scopeSelect.value === "file" ? "Restore all pages" : "Restore current page";
     forgetButton.disabled = controlsDisabled || !fileId;
+    forgetAllButton.disabled = controlsDisabled || !fileId;
     if (!busy && !blockingRecovery && restoreDirectionFocus) {
       restoreDirectionFocus = false;
       focusFirstAvailable([directionButton, directionSelect, applyButton, scopeSelect, chooseFileButton]);
@@ -344,11 +346,10 @@
     return option;
   }
 
-  function useDictionary(text, name, language = "", parsedData = null) {
+  function useDictionary(data, name, language = "") {
     if (typeof name !== "string" || !name.length || name.length > TRANSLATION_LIMITS.maxSavedNameLength) {
       throw new Error("Invalid saved filename.");
     }
-    const data = parsedData ?? parseDictionary(text);
     const options = [createLanguagePlaceholder()];
     for (const code of Object.keys(data)) {
       const baseLanguage = code.split("-")[0].toUpperCase();
@@ -359,7 +360,7 @@
     languageSelect.replaceChildren(...options);
     languageSelect.value = Object.prototype.hasOwnProperty.call(data, language) ? language : "";
     translations = data;
-    activeImport = { version: 1, name, text, language: languageSelect.value };
+    activeImport = { version: 2, name, language: languageSelect.value, translations: data };
     source.textContent = `Source: ${name}`;
     chooseFileButton.textContent = "Replace or reload JSON…";
     setStatus("Translations loaded. Choose the scope, then select a language to update the design.");
@@ -370,6 +371,7 @@
     rememberStatus.textContent = `${detail} ${action === "save"
       ? "Current translations remain usable; an older saved copy may remain."
       : action === "forget" ? "The saved copy was not cleared."
+      : action === "forget-all" ? "Saved copies were not cleared."
       : fileId ? "You can import a JSON file to continue."
       : "Reopen the plugin before applying translations."}`;
   }
@@ -406,7 +408,8 @@
     const requestId = ++storageRequestId;
     pendingStorage = { requestId, action };
     rememberStatus.textContent = action === "save" ? "Saving for this design file…"
-      : action === "forget" ? "Forgetting saved file…" : "Loading saved file…";
+      : action === "forget" ? "Forgetting saved file…"
+      : action === "forget-all" ? "Forgetting all saved files…" : "Loading saved file…";
     let sent = false;
     try {
       postToParent({
@@ -447,21 +450,34 @@
         if (result.record !== null) {
           const record = result.record;
           if (!record || typeof record !== "object" || Array.isArray(record)
-              || Object.keys(record).length !== 4 || record.version !== 1
+              || Object.keys(record).length !== 4
+              || !Object.prototype.hasOwnProperty.call(record, "version") || record.version !== 2
+              || !Object.prototype.hasOwnProperty.call(record, "name")
+              || !Object.prototype.hasOwnProperty.call(record, "language")
+              || !Object.prototype.hasOwnProperty.call(record, "translations")
               || typeof record.language !== "string"
               || record.language.length > TRANSLATION_LIMITS.maxLanguageLength) {
             throw new Error("Invalid saved file. Import a JSON file or forget the saved copy.");
           }
           // Validate every saved field before replacing the active import.
-          const data = parseDictionary(record.text);
+          const data = validateDictionary(record.translations);
+          let serialized;
+          try {
+            serialized = JSON.stringify(data);
+          } catch (error) {
+            throw new Error("Invalid saved file. Import a JSON file or forget the saved copy.");
+          }
+          if (typeof serialized !== "string" || textEncoder.encode(serialized).length > MAX_BYTES) {
+            throw new Error("Translation JSON exceeds the 1 MiB limit.");
+          }
           if (record.language && !Object.prototype.hasOwnProperty.call(data, record.language)) {
             throw new Error("Saved language is missing. Reimport the JSON file.");
           }
-          useDictionary(record.text, record.name, record.language, data);
+          useDictionary(data, record.name, record.language);
           source.textContent = `Source: ${record.name} (saved copy)`;
           setStatus("Saved translations loaded without applying. Review the scope, then change language or use the apply button.");
         }
-      } else if (action === "forget") {
+      } else if (action === "forget" || action === "forget-all") {
         translations = null;
         activeImport = null;
         failedApply = null;
@@ -470,17 +486,21 @@
         languageSelect.value = "";
         source.textContent = "Source: no file selected";
         chooseFileButton.textContent = "Choose JSON file…";
-        setStatus("Saved file forgotten. Choose a translation JSON file to get started. Design text is unchanged.");
+        setStatus(action === "forget-all"
+          ? "All saved files in this browser forgotten. Choose a translation JSON file to get started. Design text is unchanged."
+          : "Saved file forgotten. Choose a translation JSON file to get started. Design text is unchanged.");
       }
-      rememberStatus.textContent = action === "forget" || (action === "load" && result.record === null)
-        ? "No saved file for this design file." : "Saved for this design file in this browser. Never uploaded.";
+      rememberStatus.textContent = action === "forget-all"
+        ? "No saved files in this browser."
+        : action === "forget" || (action === "load" && result.record === null)
+          ? "No saved file for this design file." : "Saved for this design file in this browser. Never uploaded.";
     } catch (error) {
       showStorageError(action, error.message);
     } finally {
       if (action !== "save") setLoading(false);
       if (action === "load" && fileId) {
         requestRecoveryStatus();
-      } else if (action === "forget" && deferredContextRefresh && fileId) {
+      } else if ((action === "forget" || action === "forget-all") && deferredContextRefresh && fileId) {
         requestRecoveryStatus({ background: true });
       }
     }
@@ -559,12 +579,12 @@
       if (bytes.byteLength > MAX_BYTES) throw new Error("Translation JSON exceeds the 1 MiB limit.");
       let text;
       try {
-        // Preserve the initial BOM in the saved copy; parsing handles it.
         text = utf8Decoder.decode(bytes);
       } catch (error) {
         throw new Error("Translation JSON must use valid UTF-8.");
       }
-      useDictionary(text, file.name, languageSelect.value);
+      const data = parseDictionary(text);
+      useDictionary(data, file.name, languageSelect.value);
       requestStorage("save");
       imported = true;
     } catch (error) {
@@ -860,6 +880,11 @@
     if (!embedded || isBusy() || !fileId || !parentOrigin) return;
     setLoading(true);
     requestStorage("forget");
+  });
+  forgetAllButton.addEventListener("click", () => {
+    if (!embedded || isBusy() || !fileId || !parentOrigin) return;
+    setLoading(true);
+    requestStorage("forget-all");
   });
   scopeSelect.addEventListener("change", () => {
     if (!embedded || isBusy()) return;

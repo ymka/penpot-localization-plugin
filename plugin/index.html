@@ -18,7 +18,10 @@
   <input id="translation-file" type="file" accept=".json,application/json" aria-label="Import translation JSON" hidden>
   <small id="file-help">Choose a JSON file from your device (up to 1 MiB). A copy and your language are saved in this browser for this design file. Reimporting reapplies the selected language to the chosen scope.</small>
   <small id="remember-status" role="status" aria-live="polite">Loading saved file…</small>
-  <button id="forget" type="button" aria-describedby="remember-status" disabled>Forget saved file</button>
+  <div class="button-row">
+    <button id="forget" type="button" aria-describedby="remember-status" disabled>Forget saved file</button>
+    <button id="forget-all" type="button" aria-describedby="remember-status" disabled>Forget all saved files</button>
+  </div>
 
   <label for="scope">Apply to</label>
   <div class="select-control">
