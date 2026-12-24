@@ -28,12 +28,23 @@ const MIXED_TEXT_STYLE_PROPERTIES = [
 ];
 const CONTENT_SAVE_DEBOUNCE_MS = 250;
 const NAVIGATION_COALESCE_MS = 100;
+// Keep aligned with MAX_DISPLAYED_MISSING_KEYS and MAX_ERROR_TOKEN_LENGTH in plugin/ui.js.
+const MAX_MISSING_KEYS_PAYLOAD = 20;
+const MAX_MISSING_KEY_LENGTH = 40;
 
 class PluginError extends Error {
   constructor(message) {
     super(message);
     this.name = "PluginError";
   }
+}
+
+function truncateMissingKey(key) {
+  if (key.length <= MAX_MISSING_KEY_LENGTH) return key;
+  const chars = Array.from(key.slice(0, (MAX_MISSING_KEY_LENGTH + 1) * 2));
+  return chars.length > MAX_MISSING_KEY_LENGTH
+    ? `${chars.slice(0, MAX_MISSING_KEY_LENGTH).join("")}…`
+    : key;
 }
 
 function hasMixedTextStyle(layer) {
@@ -557,9 +568,12 @@ function isActivePage(fileId, pageId) {
 
 async function openMutationPage(pageId) {
   let timeout;
+  const navigation = Promise.resolve(penpot.openPage(pageId));
+  // Prevent an unhandled rejection if penpot.openPage rejects after the timeout settles.
+  navigation.catch(() => {});
   try {
     await Promise.race([
-      penpot.openPage(pageId),
+      navigation,
       new Promise((resolve, reject) => {
         timeout = setTimeout(() => reject(new Error("Page navigation timed out.")), 10000);
       })
@@ -687,6 +701,8 @@ async function handleApply(message) {
     if (execution.then) execution = await execution;
     const contextMatches = activeContextStillMatches(context);
     const state = direction.inspectActiveRtlMetadata(context, contextMatches);
+    const missingKeys = [...plan.missing].sort();
+    const missing = missingKeys.slice(0, MAX_MISSING_KEYS_PAYLOAD).map(truncateMissingKey);
     penpot.ui.sendMessage({
       type: replyType,
       requestId: message.requestId,
@@ -721,7 +737,8 @@ async function handleApply(message) {
       layoutFailureReasons: plan.layoutFailureReasons,
       historyFailed: execution.historyFailed,
       restoreAvailable: recovery.hasRecovery(context) || state.restoreAvailable,
-      missing: [...plan.missing].sort()
+      missing,
+      missingTotal: missingKeys.length
     });
   } catch (error) {
     console.error("Localization failed.");
@@ -817,6 +834,10 @@ penpot.ui.onMessage((message) => {
       sendOperationError("recovery-status-result", PROTOCOL_MISMATCH_ERROR, message.requestId);
       return;
     }
+    if (mutationPending) {
+      sendOperationError("recovery-status-result", "Another design update is in progress.", message.requestId);
+      return;
+    }
     handleRecoveryStatus(message);
   }
 });
@@ -835,8 +856,13 @@ function clearScheduledContextRefresh() {
 }
 
 function emitContextChanged(reason) {
-  if (mutationPending || protocolRejected) return;
-  penpot.ui.sendMessage({ type: "design-context-changed", reason });
+  if (mutationPending || protocolRejected) return false;
+  try {
+    penpot.ui.sendMessage({ type: "design-context-changed", reason });
+    return true;
+  } catch (error) {
+    return false;
+  }
 }
 
 function startNavigationCooldown() {
@@ -844,8 +870,7 @@ function startNavigationCooldown() {
     navigationCooldownTimer = null;
     if (navigationTrailingPending && !mutationPending) {
       navigationTrailingPending = false;
-      emitContextChanged("navigation");
-      startNavigationCooldown();
+      if (emitContextChanged("navigation")) startNavigationCooldown();
     } else {
       navigationTrailingPending = false;
     }
@@ -877,8 +902,7 @@ function scheduleContextRefresh(reason) {
     if (!navigationRefreshQueued) return;
     navigationRefreshQueued = false;
     if (mutationPending) return;
-    emitContextChanged("navigation");
-    startNavigationCooldown();
+    if (emitContextChanged("navigation")) startNavigationCooldown();
   });
 }
 

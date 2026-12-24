@@ -29,6 +29,8 @@
   };
   const MAX_BYTES = TRANSLATION_LIMITS.maxBytes;
   const MAX_ERROR_TOKEN_LENGTH = 40;
+  // Keep aligned with MAX_MISSING_KEYS_PAYLOAD in src/plugin.js.
+  const MAX_DISPLAYED_MISSING_KEYS = 20;
   // Keep aligned with src/plugin.js. Bump whenever UI <-> adapter messages change incompatibly.
   const PROTOCOL_VERSION = 1;
   const PROTOCOL_MISMATCH_ERROR =
@@ -780,6 +782,11 @@
       const hasDirectionSnapshot = isValidDirectionValue(result.scopeDirection)
         && isValidPageId(result.pageId);
       const hasNullSnapshot = result.scopeDirection === null && result.pageId === null;
+      const validMissing = Array.isArray(result.missing)
+        && result.missing.every(key => typeof key === "string");
+      const missingTotal = result.missingTotal === undefined
+        ? (validMissing ? result.missing.length : -1)
+        : result.missingTotal;
       if ((direction ? result.direction !== direction : result.language !== request.language)
           || (!hasDirectionSnapshot && !hasNullSnapshot)
           || counts.some(count => !Number.isSafeInteger(count) || count < 0)
@@ -788,7 +795,9 @@
           || result.layoutMetadataConflicts > result.layoutConflicts
           || result.styleFailed + result.layoutFailed > result.failed
           || !validLayoutFailureReasons(result.layoutFailureReasons, result.layoutFailed)
-          || !Array.isArray(result.missing) || result.missing.some(key => typeof key !== "string")
+          || !validMissing
+          || !Number.isSafeInteger(missingTotal) || missingTotal < result.missing.length
+          || (missingTotal > 0 && result.missing.length === 0)
           || typeof result.rtl !== "boolean"
           || typeof result.layoutMirrored !== "boolean"
           || typeof result.layoutStateComplete !== "boolean"
@@ -808,7 +817,12 @@
         `${result.language}: updated ${result.changed} text layer(s) across ${result.pageCount} page(s).`,
         `${result.alreadyCorrect} already matched; ${result.tagged} tagged layer(s) found.`
       ];
-      if (result.missing.length) parts.push(`Missing translation keys: ${result.missing.join(", ")}`);
+      if (missingTotal > 0) {
+        const displayed = result.missing.slice(0, MAX_DISPLAYED_MISSING_KEYS).map(formatErrorToken);
+        const remaining = missingTotal - displayed.length;
+        const suffix = remaining > 0 ? `, and ${remaining} more` : "";
+        parts.push(`Missing translation keys: ${displayed.join(", ")}${suffix}`);
+      }
       if (result.skipped) parts.push(direction
         ? `${result.skipped} layer(s) with mixed direction or alignment were skipped.`
         : `${result.skipped} mixed-style layer(s) skipped to preserve formatting.`);
@@ -836,7 +850,7 @@
         || result.conflicts > 0 || result.historyFailed;
       const warning = result.skipped > 0 || result.mainComponentSkipped > 0
         || result.layoutSkipped > 0
-        || result.missing.length > 0 || result.styleConflicts > 0
+        || missingTotal > 0 || result.styleConflicts > 0
         || result.layoutConflicts > 0 || result.styleFailed > 0 || result.styleUnsupported > 0
         || result.layoutFailed > 0;
       if (!direction) failedApply = blockingFailure ? request.payload : null;

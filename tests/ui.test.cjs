@@ -3171,3 +3171,113 @@ test('UI request timeouts release busy state for startup, storage, context, appl
     assert.equal(clock.pendingCount(), 0);
   }
 });
+
+test('UI caps and truncates missing translation keys in #status and validates missingTotal', async () => {
+  // 1. End-to-end UI + adapter with 25 missing keys including oversized ASCII and emoji surrogate keys.
+  const longAscii = `a_${'x'.repeat(80)}`;
+  const longEmoji = `b_${'😀'.repeat(45)}`;
+  const shortKeys = Array.from({ length: 23 }, (_, index) => `k${String(index + 1).padStart(2, '0')}`);
+  const layers = [longAscii, longEmoji, ...shortKeys].map((key, index) => ({
+    id: `missing-${index}`, name: `i18n.${key}`, characters: 'Original', direction: 'ltr', align: 'left'
+  }));
+  const currentPage = { id: 'page-missing', findShapes: criteria => (criteria?.type === 'board' ? [] : layers) };
+  const app = await ui({ EN: {} }, { currentPage });
+
+  app.elements.get('language').value = 'EN';
+  app.elements.get('language').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const status = app.elements.get('status');
+  assert.equal(status.classList.contains('warning'), true);
+  assert.equal(status.classList.contains('error'), false);
+  const missingLine = status.textContent.split('\n').find(line => line.startsWith('Missing translation keys:'));
+  assert.ok(missingLine, 'expected Missing translation keys summary line');
+  assert.ok(missingLine.includes(`${longAscii.slice(0, 40)}…`));
+  assert.ok(missingLine.includes(`b_${'😀'.repeat(38)}…`));
+  assert.ok(!missingLine.includes('x'.repeat(45)), 'oversized ASCII tail must be truncated');
+  assert.ok(missingLine.endsWith(', and 5 more'), `expected ", and 5 more" suffix, got: ${missingLine}`);
+  assert.ok(!missingLine.includes('k19'), 'keys beyond the 20-key cap must be omitted');
+
+  // 2. UI independently caps and truncates oversized synthetic payloads even without missingTotal.
+  const replies = [];
+  const syntheticApp = await ui({ EN: {} }, { holdApplyReplies: replies });
+  syntheticApp.elements.get('language').value = 'EN';
+  syntheticApp.elements.get('language').listeners.change();
+  const oversizedKeys = Array.from({ length: 24 }, (_, index) => `key_${String(index + 1).padStart(2, '0')}_${'z'.repeat(60)}`);
+  const syntheticReply = { ...replies[0], missing: oversizedKeys };
+  delete syntheticReply.missingTotal;
+  syntheticApp.events.message({ source: syntheticApp.parent, origin: syntheticApp.parentOrigin, data: syntheticReply });
+  const syntheticLine = syntheticApp.elements.get('status').textContent
+    .split('\n')
+    .find(line => line.startsWith('Missing translation keys:'));
+  assert.ok(syntheticLine);
+  assert.ok(syntheticLine.includes(`${oversizedKeys[0].slice(0, 40)}…`));
+  assert.ok(!syntheticLine.includes('z'.repeat(45)));
+  assert.ok(syntheticLine.endsWith(', and 4 more'));
+  assert.ok(!syntheticLine.includes('key_21'));
+
+  // 3. Malformed missingTotal values are rejected and release busy controls.
+  for (const malformed of [
+    { missing: ['a'], missingTotal: 0 },
+    { missing: [], missingTotal: 3 },
+    { missing: ['a'], missingTotal: -1 },
+    { missing: ['a'], missingTotal: '1' },
+    { missing: ['a'], missingTotal: null }
+  ]) {
+    const held = [];
+    const checkApp = await ui({ EN: {} }, { holdApplyReplies: held });
+    checkApp.elements.get('language').value = 'EN';
+    checkApp.elements.get('language').listeners.change();
+    checkApp.events.message({
+      source: checkApp.parent,
+      origin: checkApp.parentOrigin,
+      data: { ...held[0], ...malformed }
+    });
+    assert.match(checkApp.elements.get('status').textContent, /Invalid localization result/);
+    assert.equal(checkApp.elements.get('status').classList.contains('error'), true);
+    assert.equal(checkApp.elements.get('language').disabled, false);
+    assert.equal(checkApp.elements.get('apply').disabled, false);
+  }
+});
+
+test('UI handles recovery-status-request rejection during an in-flight adapter mutation cleanly', async () => {
+  const clock = createFakeClock();
+  let finishNavigation;
+  const page1 = { id: 'p1', findShapes: () => [{ id: 't1', name: 'i18n.title', characters: 'A', direction: 'ltr', align: 'left' }] };
+  const page2 = { id: 'p2', findShapes: () => [{ id: 't2', name: 'i18n.title', characters: 'B', direction: 'ltr', align: 'left' }] };
+  const app = await ui({ EN: { title: 'Hello' } }, {
+    currentPage: page1,
+    pages: [page1, page2],
+    uiSetTimeout: clock.setTimeout,
+    uiClearTimeout: clock.clearTimeout
+  });
+  app.penpot.openPage = id => new Promise(resolve => {
+    finishNavigation = () => {
+      app.penpot.currentPage = app.penpot.currentFile.pages.find(candidate => candidate.id === id);
+      resolve();
+    };
+  });
+
+  app.elements.get('scope').value = 'file';
+  app.elements.get('scope').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.elements.get('direction-status').textContent, 'Direction: LTR');
+
+  // Start file-scoped apply; adapter stalls in openPage, then UI times out at 30s and probes recovery status.
+  app.elements.get('language').value = 'EN';
+  app.elements.get('language').listeners.change();
+  assert.equal(typeof finishNavigation, 'function');
+  clock.advance(30000);
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Adapter rejects the mid-mutation recovery-status-request so UI clears directionContext instead of showing stale/pending state.
+  assert.equal(app.elements.get('direction-status').textContent, 'Direction is unavailable.');
+  assert.equal(app.elements.get('switch-direction').hidden, true);
+  assert.equal(app.elements.get('language').disabled, false);
+
+  // Finish the stalled adapter navigation cleanly so no dangling promises remain.
+  finishNavigation();
+  await new Promise(resolve => setImmediate(resolve));
+  finishNavigation();
+  await new Promise(resolve => setImmediate(resolve));
+});
