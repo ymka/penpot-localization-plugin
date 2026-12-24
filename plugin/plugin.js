@@ -27,14 +27,50 @@ const STORAGE_LIMITS = {
 
 function createTranslationValidation(ErrorType = Error) {
   const MAX_BYTES = TRANSLATION_LIMITS.maxBytes;
-  const textEncoder = new TextEncoder();
+  let textEncoder = null;
+  if (typeof TextEncoder === "function") {
+    try {
+      const candidate = new TextEncoder();
+      if (candidate && typeof candidate.encode === "function") {
+        textEncoder = candidate;
+      }
+    } catch (error) {
+      textEncoder = null;
+    }
+  }
 
   function hasOwn(object, key) {
     return Object.prototype.hasOwnProperty.call(object, key);
   }
 
+  function utf8ByteLengthFallback(value) {
+    let bytes = 0;
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code <= 0x7f) {
+        bytes += 1;
+      } else if (code <= 0x7ff) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+        const next = value.charCodeAt(index + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          index += 1;
+        } else {
+          // Lone high surrogate encodes as U+FFFD (3 bytes in UTF-8).
+          bytes += 3;
+        }
+      } else {
+        // BMP >= 0x800 or lone surrogate (U+FFFD) encodes as 3 bytes in UTF-8.
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
   function utf8ByteLength(value) {
-    return textEncoder.encode(value).length;
+    if (textEncoder) return textEncoder.encode(value).length;
+    return utf8ByteLengthFallback(value);
   }
 
   function isValidTimestamp(value) {
@@ -1318,6 +1354,10 @@ function createRecovery({
 
 penpot.ui.open("Penpot Localization", "index.html", { width: 360, height: 700 });
 
+// Keep aligned with plugin/ui.js. Bump whenever UI <-> adapter messages change incompatibly.
+const PROTOCOL_VERSION = 1;
+const PROTOCOL_MISMATCH_ERROR =
+  "Plugin UI and adapter versions do not match. Reopen the plugin or refresh Penpot.";
 const STORAGE_PREFIX = "localization.saved-import.v1:";
 const MIXED_TEXT_STYLE_PROPERTIES = [
   "fontId",
@@ -1381,6 +1421,7 @@ const recovery = createRecovery({
 });
 
 let mutationPending = false;
+let protocolRejected = false;
 let navigationRefreshQueued = false;
 let navigationTrailingPending = false;
 let navigationCooldownTimer = null;
@@ -1496,12 +1537,36 @@ function refreshLoadedImport(targetKey, decoded, raw) {
   }
 }
 
+function hasProtocolMismatch(message, requireVersion = false) {
+  if (requireVersion) return message.protocolVersion !== PROTOCOL_VERSION;
+  if (protocolRejected) return true;
+  return message.protocolVersion !== undefined && message.protocolVersion !== PROTOCOL_VERSION;
+}
+
 function handleSavedImport(message) {
   if (!Number.isSafeInteger(message.requestId) || message.requestId < 1
       || !["load", "save", "forget", "forget-all"].includes(message.action)) return;
   const reply = {
-    type: "saved-import-result", requestId: message.requestId, action: message.action
+    type: "saved-import-result",
+    requestId: message.requestId,
+    action: message.action,
+    ...(message.action === "load" ? { protocolVersion: PROTOCOL_VERSION } : {})
   };
+  if (message.action === "load") {
+    if (hasProtocolMismatch(message, true)) {
+      protocolRejected = true;
+      reply.ok = false;
+      reply.error = PROTOCOL_MISMATCH_ERROR;
+      penpot.ui.sendMessage(reply);
+      return;
+    }
+    protocolRejected = false;
+  } else if (hasProtocolMismatch(message)) {
+    reply.ok = false;
+    reply.error = PROTOCOL_MISMATCH_ERROR;
+    penpot.ui.sendMessage(reply);
+    return;
+  }
   try {
     const fileId = penpot.currentFile && penpot.currentFile.id;
     if (!isValidId(fileId)) throw new Error("Open a design file, then reopen the plugin.");
@@ -2075,12 +2140,20 @@ penpot.ui.onMessage((message) => {
   }
   if (!message || !Number.isSafeInteger(message.requestId) || message.requestId < 1) return;
   if (message.type === "design-context-request") {
+    if (hasProtocolMismatch(message)) {
+      sendOperationError("design-context-result", PROTOCOL_MISMATCH_ERROR, message.requestId);
+      return;
+    }
     handleDesignContext(message);
   } else if (["apply-language", "switch-direction", "restore-localization"].includes(message.type)) {
     const restore = message.type === "restore-localization";
+    const replyType = restore ? "restore-result"
+      : message.type === "switch-direction" ? "direction-result" : "localization-result";
+    if (hasProtocolMismatch(message)) {
+      sendOperationError(replyType, PROTOCOL_MISMATCH_ERROR, message.requestId);
+      return;
+    }
     if (mutationPending) {
-      const replyType = restore ? "restore-result"
-        : message.type === "switch-direction" ? "direction-result" : "localization-result";
       sendOperationError(replyType, "Another design update is in progress.", message.requestId);
       return;
     }
@@ -2088,6 +2161,10 @@ penpot.ui.onMessage((message) => {
     clearScheduledContextRefresh();
     return restore ? handleRestore(message) : handleApply(message);
   } else if (message.type === "recovery-status-request") {
+    if (hasProtocolMismatch(message)) {
+      sendOperationError("recovery-status-result", PROTOCOL_MISMATCH_ERROR, message.requestId);
+      return;
+    }
     handleRecoveryStatus(message);
   }
 });
@@ -2106,7 +2183,7 @@ function clearScheduledContextRefresh() {
 }
 
 function emitContextChanged(reason) {
-  if (mutationPending) return;
+  if (mutationPending || protocolRejected) return;
   penpot.ui.sendMessage({ type: "design-context-changed", reason });
 }
 

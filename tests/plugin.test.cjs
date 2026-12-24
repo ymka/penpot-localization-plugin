@@ -505,15 +505,15 @@ test('saved imports use distinct file keys and never write design text', () => {
   assert.equal(storedA.version, 2);
   assert.equal(Object.prototype.hasOwnProperty.call(storedA, 'text'), false);
   assert.equal(Number.isSafeInteger(storedA.lastUsedAt) && storedA.lastUsedAt > 0, true);
-  appA.send({ ...request, action: 'load' });
+  appA.send({ ...request, action: 'load', protocolVersion: 1 });
   assert.deepEqual(appA.messages.at(-1).record, savedImport());
-  appB.send({ ...request, action: 'load' });
+  appB.send({ ...request, action: 'load', protocolVersion: 1 });
   assert.equal(appB.messages.at(-1).record.language, '');
   appA.send({ ...request, action: 'forget' });
   assert.equal(appA.messages.at(-1).ok, true);
-  appA.send({ ...request, action: 'load' });
+  appA.send({ ...request, action: 'load', protocolVersion: 1 });
   assert.equal(appA.messages.at(-1).record, null);
-  appB.send({ ...request, action: 'load' });
+  appB.send({ ...request, action: 'load', protocolVersion: 1 });
   assert.equal(appB.messages.at(-1).record.language, '');
   assert.equal(writes, 0);
 });
@@ -556,7 +556,7 @@ test('storage requests validate records and context before accessing storage', (
 });
 
 test('corrupt saved data and storage exceptions fail without exposing storage contents', () => {
-  const request = { type: 'saved-import-request', requestId: 1, action: 'load', fileId: 'file-a', record: savedImport() };
+  const request = { type: 'saved-import-request', requestId: 1, action: 'load', protocolVersion: 1, fileId: 'file-a', record: savedImport() };
   for (const stored of [
     '{',
     JSON.stringify({ version: 1, name: 'x.json', text: 'null', language: '' }),
@@ -592,7 +592,7 @@ test('storage accepts byte boundary, literal prototype keys, and migrates legacy
   const record = savedImport({ translations: maxDict });
   app.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record });
   assert.equal(app.messages.at(-1).ok, true);
-  app.send({ type: 'saved-import-request', requestId: 2, action: 'load' });
+  app.send({ type: 'saved-import-request', requestId: 2, action: 'load', protocolVersion: 1 });
   const loaded = app.messages.at(-1).record;
   assert.deepEqual(loaded, record);
   assert.equal(Object.prototype.hasOwnProperty.call(loaded.translations.EN, '__proto__'), true);
@@ -602,7 +602,7 @@ test('storage accepts byte boundary, literal prototype keys, and migrates legacy
   const legacyText = '\uFEFF' + JSON.stringify(protoDict, null, 2) + ' '.repeat(2048);
   const legacyRaw = JSON.stringify({ version: 1, name: 'legacy.json', text: legacyText, language: 'EN' });
   storage.set('localization.saved-import.v1:file-a', legacyRaw);
-  app.send({ type: 'saved-import-request', requestId: 3, action: 'load' });
+  app.send({ type: 'saved-import-request', requestId: 3, action: 'load', protocolVersion: 1 });
   assert.equal(app.messages.at(-1).ok, true);
   assert.deepEqual(app.messages.at(-1).record, {
     version: 2, name: 'legacy.json', language: 'EN', translations: protoDict
@@ -621,7 +621,7 @@ test('storage accepts byte boundary, literal prototype keys, and migrates legacy
       setItem() { throw new Error('read-only'); }
     }
   });
-  readOnlyApp.send({ type: 'saved-import-request', requestId: 4, action: 'load' });
+  readOnlyApp.send({ type: 'saved-import-request', requestId: 4, action: 'load', protocolVersion: 1 });
   assert.equal(readOnlyApp.messages.at(-1).ok, true);
   assert.deepEqual(readOnlyApp.messages.at(-1).record, {
     version: 2, name: 'legacy.json', language: 'EN', translations: protoDict
@@ -681,7 +681,7 @@ test('cross-file storage enforces the 1.5 MiB byte budget with true LRU eviction
   assert.equal(storage.has('localization.saved-import.v1:file-b'), true);
 
   // Loading file-a refreshes its recency so file-b becomes the LRU victim.
-  appA.send({ type: 'saved-import-request', requestId: 3, action: 'load', fileId: 'file-a' });
+  appA.send({ type: 'saved-import-request', requestId: 3, action: 'load', protocolVersion: 1, fileId: 'file-a' });
   assert.equal(appA.messages.at(-1).ok, true);
 
   // Saving file-c (~600 KiB) exceeds 1.5 MiB -> evicts file-b, keeps file-a, file-c, and unrelated key.
@@ -752,7 +752,7 @@ test('reopening the newest single saved file performs no redundant storage write
   const app = runtime(undefined, { localStorage: countedStorage });
   app.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record: savedImport() });
   assert.equal(writes, 1);
-  app.send({ type: 'saved-import-request', requestId: 2, action: 'load' });
+  app.send({ type: 'saved-import-request', requestId: 2, action: 'load', protocolVersion: 1 });
   assert.equal(app.messages.at(-1).ok, true);
   assert.equal(writes, 1, 'loading sole v2 entry should not rewrite storage');
 });
@@ -2690,7 +2690,7 @@ test('adapter reuses a single TextEncoder across saved-import and apply validati
   app.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record });
   assert.equal(app.messages.at(-1).ok, true);
 
-  app.send({ type: 'saved-import-request', requestId: 2, action: 'load', fileId: 'file-a' });
+  app.send({ type: 'saved-import-request', requestId: 2, action: 'load', protocolVersion: 1, fileId: 'file-a' });
   assert.equal(app.messages.at(-1).ok, true);
   assert.deepEqual(app.messages.at(-1).record, record);
 
@@ -2886,4 +2886,156 @@ test('throwing isComponentMainInstance is isolated per text layer without blocki
   assert.equal(rtl.styleFailed, 1);
   assert.equal(good.direction, 'rtl');
   assert.equal(broken.direction, 'ltr');
+});
+
+test('adapter runs without TextEncoder (SES Compartment fallback) and matches exact UTF-8 byte lengths', () => {
+  // 1. Verify the pure-JS UTF-8 byte-length helper matches TextEncoder across all UTF-16 ranges and lone surrogates.
+  const validationCode = readFileSync(path.join(__dirname, '..', 'src', 'translation-validation.js'), 'utf8');
+  const fallbackValidation = vm.runInNewContext(
+    `${validationCode}\ncreateTranslationValidation(Error);`,
+    { TextEncoder: undefined }
+  );
+  const nativeEncoder = new TextEncoder();
+  const samples = [
+    '',
+    'hello world',
+    '\u0000\u007f',
+    '\u0080\u07fféПриветمرحبا',
+    '\u0800\ud7ff\ue000\uffff語✓\ufeff',
+    '😀🚀𐐷👨‍👩‍👧‍👦',
+    '\ud83d',
+    '\ude00',
+    '\ud83da',
+    'a\udc00b',
+    '\ud83d\ud83d\ude00',
+    '\ude00\ud83d'
+  ];
+  for (const sample of samples) {
+    assert.equal(
+      fallbackValidation.utf8ByteLength(sample),
+      nativeEncoder.encode(sample).length,
+      `UTF-8 byte length mismatch for ${JSON.stringify(sample)}`
+    );
+  }
+
+  // 2. Adapter starts, registers onMessage, enforces the 1 MiB byte boundary, saves/loads, and applies without TextEncoder.
+  for (const encoderOverride of [undefined, function ThrowingTextEncoder() { throw new Error('SES blocked'); }]) {
+    const { localStorage } = createMockStorage();
+    const layer = text('i18n.login.title', 'Original');
+    const app = runtime([page(layer)], { TextEncoder: encoderOverride, localStorage });
+    assert.equal(typeof app.send, 'function', 'onMessage must bind even when TextEncoder is unavailable');
+
+    // Startup load succeeds and reports protocolVersion.
+    app.send({ type: 'saved-import-request', requestId: 1, action: 'load', protocolVersion: 1 });
+    assert.equal(app.messages.at(-1).ok, true);
+    assert.equal(app.messages.at(-1).protocolVersion, 1);
+
+    // Exact 1 MiB boundary with multi-byte UTF-8 (3-byte CJK + 4-byte emoji) is accepted; +1 byte is rejected.
+    const emojiBlock = '😀'.repeat(5000); // 10,000 UTF-16 code units, 20,000 UTF-8 bytes
+    const entries = {};
+    for (let i = 0; i < 52; i++) entries[`e${i}`] = emojiBlock;
+    const baseDict = { EN: { ...entries, tail: '' } };
+    const remaining = 1024 * 1024 - nativeEncoder.encode(JSON.stringify(baseDict)).length;
+    const exactDict = { EN: { ...entries, tail: 'x'.repeat(remaining) } };
+    const overDict = { EN: { ...entries, tail: 'x'.repeat(remaining + 1) } };
+    assert.equal(nativeEncoder.encode(JSON.stringify(exactDict)).length, 1024 * 1024);
+    assert.equal(nativeEncoder.encode(JSON.stringify(overDict)).length, 1024 * 1024 + 1);
+
+    const exactRecord = { version: 2, name: 'exact.json', language: 'EN', translations: exactDict };
+    app.send({ type: 'saved-import-request', requestId: 2, action: 'save', fileId: 'file-a', record: exactRecord });
+    assert.equal(app.messages.at(-1).ok, true);
+
+    const overRecord = { version: 2, name: 'over.json', language: 'EN', translations: overDict };
+    app.send({ type: 'saved-import-request', requestId: 3, action: 'save', fileId: 'file-a', record: overRecord });
+    assert.equal(app.messages.at(-1).ok, false);
+
+    const applied = app.apply({ requestId: 4, language: 'ZH', translations: { ZH: { 'login.title': '你好 😀' } } });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.changed, 1);
+    assert.equal(layer.characters, '你好 😀');
+  }
+});
+
+test('startup handshake rejects missing or mismatched protocolVersion and blocks all subsequent writes', () => {
+  const { storage, localStorage } = createMockStorage([
+    ['localization.saved-import.v1:file-a', JSON.stringify({
+      version: 2, name: 'saved.json', language: 'ES', translations: { ES: { 'login.title': 'Hola' } }, lastUsedAt: 1
+    })]
+  ]);
+  for (const badVersion of [undefined, null, 0, 2, '1']) {
+    let storageReads = 0;
+    const guardedStorage = {
+      ...localStorage,
+      getItem(key) { storageReads++; return localStorage.getItem(key); },
+      setItem() { throw new Error('must not write storage on mismatch'); },
+      removeItem() { throw new Error('must not remove storage on mismatch'); }
+    };
+    const layer = rtlText('i18n.login.title', 'Original');
+    const app = runtime([page(layer)], { localStorage: guardedStorage });
+
+    const loadMessage = { type: 'saved-import-request', requestId: 1, action: 'load' };
+    if (badVersion !== undefined) loadMessage.protocolVersion = badVersion;
+    app.send(loadMessage);
+
+    const loadReply = app.messages.at(-1);
+    assert.equal(loadReply.type, 'saved-import-result');
+    assert.equal(loadReply.requestId, 1);
+    assert.equal(loadReply.action, 'load');
+    assert.equal(loadReply.ok, false);
+    assert.equal(loadReply.protocolVersion, 1);
+    assert.equal(loadReply.fileId, undefined, 'mismatched handshake must omit fileId so older UIs cannot proceed');
+    assert.match(loadReply.error, /versions do not match/i);
+    assert.equal(storageReads, 0);
+
+    // Every follow-up operation on this mismatched session is rejected without touching storage or design.
+    app.send({ type: 'saved-import-request', requestId: 2, action: 'save', fileId: 'file-a', record: savedImport() });
+    assert.equal(app.messages.at(-1).ok, false);
+    assert.match(app.messages.at(-1).error, /versions do not match/i);
+
+    app.send({ type: 'design-context-request', requestId: 3 });
+    assert.equal(app.messages.at(-1).ok, false);
+    assert.match(app.messages.at(-1).error, /versions do not match/i);
+
+    app.send({ type: 'recovery-status-request', requestId: 4, fileId: 'file-a', scope: 'page' });
+    assert.equal(app.messages.at(-1).ok, false);
+    assert.match(app.messages.at(-1).error, /versions do not match/i);
+
+    const applyReply = app.apply({ requestId: 5 });
+    assert.equal(applyReply.ok, false);
+    assert.match(applyReply.error, /versions do not match/i);
+
+    const dirReply = app.switchDirection('rtl', { requestId: 6 });
+    assert.equal(dirReply.ok, false);
+    assert.match(dirReply.error, /versions do not match/i);
+
+    const restoreReply = app.restore({ requestId: 7 });
+    assert.equal(restoreReply.ok, false);
+    assert.match(restoreReply.error, /versions do not match/i);
+
+    // Context change events are also suppressed after a rejected handshake.
+    const countBeforeEvents = app.messages.length;
+    app.penpotEvents.pagechange?.();
+    assert.equal(app.messages.length, countBeforeEvents);
+
+    assert.equal(layer.characters, 'Original');
+    assert.equal(layer.direction, 'ltr');
+    assert.equal(app.history.length, 0);
+    assert.equal(storage.size, 1);
+  }
+
+  // Even without a prior load handshake, an explicit mismatched protocolVersion on a mutation is rejected.
+  const directLayer = text('i18n.login.title', 'Original');
+  const directApp = runtime([page(directLayer)]);
+  const directReply = directApp.apply({ requestId: 1, protocolVersion: 99 });
+  assert.equal(directReply.ok, false);
+  assert.match(directReply.error, /versions do not match/i);
+  assert.equal(directLayer.characters, 'Original');
+  assert.equal(directApp.history.length, 0);
+
+  // Valid protocolVersion with no open file still reports protocolVersion alongside the missing-file error.
+  const noFileApp = runtime([page()], { currentFile: null });
+  noFileApp.send({ type: 'saved-import-request', requestId: 1, action: 'load', protocolVersion: 1 });
+  assert.equal(noFileApp.messages.at(-1).ok, false);
+  assert.equal(noFileApp.messages.at(-1).protocolVersion, 1);
+  assert.match(noFileApp.messages.at(-1).error, /Open the intended design file/);
 });
