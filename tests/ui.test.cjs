@@ -116,7 +116,9 @@ async function ui(data, options = {}) {
     pages: options.pages === undefined ? [currentPage] : options.pages });
   const historyEvents = [];
   const penpotEvents = {};
+  let openedUrl = null;
   const penpot = {
+    ...(options.theme !== undefined ? { theme: options.theme } : {}),
     on(type, callback) { penpotEvents[type] = callback; },
     async openPage(id) { this.currentPage = this.currentFile.pages.find(page => page.id === id); },
     history: {
@@ -129,7 +131,7 @@ async function ui(data, options = {}) {
       removeItem: key => storage.delete(key),
       getKeys: () => Array.from(storage.keys())
     },
-    ui: { open() {}, onMessage(fn) { receive = fn; }, sendMessage(data) {
+    ui: { open(title, url) { openedUrl = url; }, onMessage(fn) { receive = fn; }, sendMessage(data) {
       if (options.holdReplies && data.type === 'saved-import-result') options.holdReplies.push(data);
       else if (options.holdDirectionReplies && data.type === 'direction-result') options.holdDirectionReplies.push(data);
       else if (options.holdApplyReplies && data.type === 'localization-result') options.holdApplyReplies.push(data);
@@ -155,7 +157,11 @@ async function ui(data, options = {}) {
     clearTimeout: options.clearTimeout || clearTimeout,
     console: { error() {} }
   });
-  const document = { activeElement: null, getElementById: id => elements.get(id) };
+  const document = {
+    activeElement: null,
+    documentElement: { dataset: {} },
+    getElementById: id => elements.get(id)
+  };
   for (const [id, element] of elements.entries()) {
     let disabled = element.disabled;
     let hidden = element.hidden;
@@ -188,8 +194,12 @@ async function ui(data, options = {}) {
       document.activeElement = element;
     };
   }
+  const locationSearch = options.locationSearch !== undefined
+    ? options.locationSearch
+    : (typeof openedUrl === 'string' ? new URL(openedUrl, 'https://plugin.test/').search : '');
   const windowObject = {
     parent,
+    location: { search: locationSearch },
     addEventListener: (name, fn) => { events[name] = fn; }
   };
   if (options.standalone) {
@@ -206,6 +216,7 @@ async function ui(data, options = {}) {
     parent: windowObject.parent,
     window: windowObject,
     URL,
+    URLSearchParams,
     Option: function(text, value) { this.text = text; this.value = value; this.disabled = false; },
     TextEncoder: options.uiTextEncoder || TextEncoder,
     TextDecoder: options.uiTextDecoder || TextDecoder,
@@ -219,7 +230,7 @@ async function ui(data, options = {}) {
   await new Promise(resolve => setImmediate(resolve));
   const app = { elements, events, parent: windowObject.parent, window: windowObject,
     parentOrigin, postedMessages, messages, storageRequests, contextRequests,
-    recoveryRequests, storage,
+    recoveryRequests, storage, openedUrl,
     penpot, penpotEvents, document, historyEvents };
   if (data !== undefined) await importFile(app, JSON.stringify(data));
   return app;
@@ -3280,4 +3291,126 @@ test('UI handles recovery-status-request rejection during an in-flight adapter m
   await new Promise(resolve => setImmediate(resolve));
   finishNavigation();
   await new Promise(resolve => setImmediate(resolve));
+});
+
+test('UI stylesheet uses custom properties with prefers-color-scheme and explicit data-theme overrides without light-dark()', () => {
+  const css = readFileSync(path.join(pluginDirectory, stylesheetHref), 'utf8');
+  assert.doesNotMatch(css, /\blight-dark\s*\(/i, 'ui.css should not depend on CSS light-dark()');
+  for (const token of [
+    '--bg', '--text', '--text-muted', '--text-subtle',
+    '--control-border', '--control-bg', '--accent', '--accent-text',
+    '--status-bg', '--status-error', '--status-warning'
+  ]) {
+    assert.match(css, new RegExp(`${token}\\s*:`), `Expected custom property ${token} in ui.css`);
+    assert.match(css, new RegExp(`var\\(${token}\\)`), `Expected var(${token}) usage in ui.css`);
+  }
+  assert.match(css, /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{[\s\S]*?:root:not\(\[data-theme="light"\]\)/);
+  assert.match(css, /:root\[data-theme="light"\]\s*\{[^}]*color-scheme:\s*light;/);
+  assert.match(css, /:root\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;[^}]*--accent:\s*#9ab7ff;[^}]*--accent-text:\s*#111a2e;/);
+  for (const directory of ['/', '/penpot-localization-plugin/plugin/']) {
+    const themedUrl = new URL(`${directory}index.html?theme=dark`, 'https://example.test');
+    assert.equal(new URL(stylesheetHref, themedUrl).href,
+      `https://example.test${directory}ui.css`);
+    assert.equal(new URL(scriptSource, themedUrl).href,
+      `https://example.test${directory}ui.js`);
+  }
+});
+
+test('UI syncs Penpot theme from ?theme=, startup load reply, and live themechange while validating origins and payloads', async () => {
+  // 1. Initial ?theme= from penpot.ui.open applies synchronously before load reply arrives.
+  const heldReplies = [];
+  const darkApp = await ui(undefined, { theme: 'dark', holdReplies: heldReplies });
+  assert.equal(darkApp.openedUrl, 'index.html?theme=dark');
+  assert.equal(darkApp.document.documentElement.dataset.theme, 'dark');
+  // Theme messages before parentOrigin is pinned are ignored.
+  darkApp.events.message({
+    source: darkApp.parent,
+    origin: darkApp.parentOrigin,
+    data: { type: 'theme-changed', theme: 'light' }
+  });
+  assert.equal(darkApp.document.documentElement.dataset.theme, 'dark');
+  // Startup load reply can sync a theme change that occurred before bootstrap finished.
+  darkApp.events.message({
+    source: darkApp.parent,
+    origin: darkApp.parentOrigin,
+    data: { ...heldReplies[0], theme: 'light' }
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(darkApp.document.documentElement.dataset.theme, 'light');
+
+  // 2. Live penpot.on("themechange") updates data-theme end-to-end.
+  darkApp.penpotEvents.themechange('dark');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(darkApp.document.documentElement.dataset.theme, 'dark');
+  darkApp.penpotEvents.themechange('light');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(darkApp.document.documentElement.dataset.theme, 'light');
+
+  // 3. Foreign source, mismatched/opaque origin, and invalid theme values are ignored.
+  darkApp.events.message({
+    source: {},
+    origin: darkApp.parentOrigin,
+    data: { type: 'theme-changed', theme: 'dark' }
+  });
+  darkApp.events.message({
+    source: darkApp.parent,
+    origin: 'https://evil.example',
+    data: { type: 'theme-changed', theme: 'dark' }
+  });
+  darkApp.events.message({
+    source: darkApp.parent,
+    origin: 'null',
+    data: { type: 'theme-changed', theme: 'dark' }
+  });
+  for (const invalidTheme of [undefined, null, '', 'system', 'DARK', '<script>', 42, {}]) {
+    darkApp.events.message({
+      source: darkApp.parent,
+      origin: darkApp.parentOrigin,
+      data: { type: 'theme-changed', theme: invalidTheme }
+    });
+  }
+  assert.equal(darkApp.document.documentElement.dataset.theme, 'light');
+
+  // 4. Missing or invalid ?theme= leaves data-theme unset for OS prefers-color-scheme fallback.
+  for (const locationSearch of ['', '?theme=', '?theme=system', '?theme=DARK', '?foo=bar']) {
+    const fallbackApp = await ui(undefined, { locationSearch });
+    assert.equal(fallbackApp.document.documentElement.dataset.theme, undefined);
+  }
+
+  // 5. Load reply still applies valid theme when storage fails with a valid fileId,
+  //    but rejects theme on protocol mismatch or untrusted origin.
+  const storageFailApp = await ui(undefined, {
+    theme: 'dark',
+    locationSearch: '',
+    localStorage: {
+      getItem() { throw new Error('storage denied'); },
+      setItem() {},
+      removeItem() {},
+      getKeys() { return []; }
+    }
+  });
+  assert.equal(storageFailApp.document.documentElement.dataset.theme, 'dark');
+
+  const mismatchHeld = [];
+  const mismatchApp = await ui(undefined, { locationSearch: '', holdReplies: mismatchHeld });
+  mismatchApp.events.message({
+    source: mismatchApp.parent,
+    origin: mismatchApp.parentOrigin,
+    data: {
+      type: 'saved-import-result',
+      requestId: mismatchHeld[0].requestId,
+      action: 'load',
+      protocolVersion: 999,
+      ok: false,
+      theme: 'dark',
+      error: 'Version mismatch'
+    }
+  });
+  assert.equal(mismatchApp.document.documentElement.dataset.theme, undefined);
+  mismatchApp.events.message({
+    source: mismatchApp.parent,
+    origin: mismatchApp.parentOrigin,
+    data: { type: 'theme-changed', theme: 'dark' }
+  });
+  assert.equal(mismatchApp.document.documentElement.dataset.theme, undefined);
 });

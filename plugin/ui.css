@@ -1,12 +1,62 @@
-:root { color-scheme: light dark; font-family: Inter, system-ui, sans-serif; }
+:root {
+  color-scheme: light dark;
+  font-family: Inter, system-ui, sans-serif;
+  --bg: #fff;
+  --text: #24252a;
+  --text-muted: #565963;
+  --text-subtle: #666a74;
+  --control-border: #bcc1cb;
+  --control-bg: #fff;
+  --accent: #315bce;
+  --accent-text: #fff;
+  --status-bg: #f3f5f8;
+  --status-error: #a32424;
+  --status-warning: #704500;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #202127;
+    --text: #f4f4f6;
+    --text-muted: #bcbfc9;
+    --text-subtle: #b1b4bd;
+    --control-border: #60646d;
+    --control-bg: #2d3037;
+    --accent: #9ab7ff;
+    --accent-text: #111a2e;
+    --status-bg: #30343c;
+    --status-error: #ffaaa7;
+    --status-warning: #ffd27a;
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #202127;
+  --text: #f4f4f6;
+  --text-muted: #bcbfc9;
+  --text-subtle: #b1b4bd;
+  --control-border: #60646d;
+  --control-bg: #2d3037;
+  --accent: #9ab7ff;
+  --accent-text: #111a2e;
+  --status-bg: #30343c;
+  --status-error: #ffaaa7;
+  --status-warning: #ffd27a;
+}
+
 * { box-sizing: border-box; }
-body { margin: 0; padding: 18px; background: light-dark(#fff, #202127); color: light-dark(#24252a, #f4f4f6); font-size: 13px; }
+body { margin: 0; padding: 18px; background: var(--bg); color: var(--text); font-size: 13px; }
 h1 { font-size: 17px; margin: 0 0 8px; }
-p { line-height: 1.45; color: light-dark(#565963, #bcbfc9); margin: 6px 0 14px; }
+p { line-height: 1.45; color: var(--text-muted); margin: 6px 0 14px; }
 h2, label { display: block; margin: 14px 0 7px; font-size: inherit; font-weight: 600; }
 #source { overflow-wrap: anywhere; font-weight: 600; color: inherit; }
 select, button { width: 100%; border-radius: 6px; font: inherit; padding: 10px 12px; }
-select, button { border: 1px solid light-dark(#bcc1cb, #60646d); background: light-dark(#fff, #2d3037); color: inherit; }
+select, button { border: 1px solid var(--control-border); background: var(--control-bg); color: inherit; }
 .select-control { position: relative; }
 .select-control select { appearance: none; -webkit-appearance: none; padding-right: 40px; }
 .select-control svg { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); pointer-events: none; }
@@ -14,13 +64,13 @@ select, button { border: 1px solid light-dark(#bcc1cb, #60646d); background: lig
 button { margin-top: 10px; cursor: pointer; }
 .button-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .button-row button { flex: 1 1 140px; margin-top: 0; }
-#apply { background: light-dark(#315bce, #9ab7ff); border-color: light-dark(#315bce, #9ab7ff); color: light-dark(#fff, #111a2e); font-weight: 600; }
+#apply { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
 #restore { font-weight: 600; }
 #direction-status { margin-bottom: 0; }
-:focus-visible { outline: 2px solid light-dark(#315bce, #9ab7ff); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 select:disabled, input:disabled, button:disabled { opacity: 0.55; cursor: default; }
-#status { margin-top: 16px; padding: 12px; border-radius: 6px; background: light-dark(#f3f5f8, #30343c); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; min-height: 54px; }
-#status.error { color: light-dark(#a32424, #ffaaa7); }
-#status.warning { color: light-dark(#704500, #ffd27a); }
-small { display: block; margin-top: 12px; color: light-dark(#666a74, #b1b4bd); line-height: 1.45; }
+#status { margin-top: 16px; padding: 12px; border-radius: 6px; background: var(--status-bg); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; min-height: 54px; }
+#status.error { color: var(--status-error); }
+#status.warning { color: var(--status-warning); }
+small { display: block; margin-top: 12px; color: var(--text-subtle); line-height: 1.45; }
 code { font: 12px ui-monospace, SFMono-Regular, monospace; }
