@@ -473,18 +473,27 @@ test('imported custom languages work and malformed selected maps fail before any
 });
 
 function savedImport(extra = {}) {
-  return { version: 1, name: 'translations.json', text: '{"EN":{"title":"Hello"}}', language: 'EN', ...extra };
+  return { version: 2, name: 'translations.json', language: 'EN', translations: { EN: { title: 'Hello' } }, ...extra };
+}
+
+function createMockStorage(initial = []) {
+  const storage = new Map(initial);
+  return {
+    storage,
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+      getKeys: () => Array.from(storage.keys())
+    }
+  };
 }
 
 test('saved imports use distinct file keys and never write design text', () => {
   let writes = 0;
   const layer = { name: 'i18n.title', get characters() { return 'Original'; },
     set characters(value) { writes++; } };
-  const storage = new Map();
-  const localStorage = {
-    getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
-    removeItem: key => storage.delete(key)
-  };
+  const { storage, localStorage } = createMockStorage();
   const appA = runtime([page(layer)], { localStorage });
   const appB = runtime([page(layer)], { localStorage, currentFile: { id: 'file-b', pages: [] } });
   const request = { type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record: savedImport() };
@@ -492,6 +501,10 @@ test('saved imports use distinct file keys and never write design text', () => {
   assert.equal(appA.messages.at(-1).ok, true);
   appB.send({ ...request, fileId: 'file-b', record: savedImport({ language: '' }) });
   assert.equal(storage.size, 2);
+  const storedA = JSON.parse(storage.get('localization.saved-import.v1:file-a'));
+  assert.equal(storedA.version, 2);
+  assert.equal(Object.prototype.hasOwnProperty.call(storedA, 'text'), false);
+  assert.equal(Number.isSafeInteger(storedA.lastUsedAt) && storedA.lastUsedAt > 0, true);
   appA.send({ ...request, action: 'load' });
   assert.deepEqual(appA.messages.at(-1).record, savedImport());
   appB.send({ ...request, action: 'load' });
@@ -508,26 +521,29 @@ test('saved imports use distinct file keys and never write design text', () => {
 test('storage requests validate records and context before accessing storage', () => {
   let storageWrites = 0;
   const app = runtime(undefined, { localStorage: {
+    getKeys() { storageWrites++; return []; },
     setItem() { storageWrites++; }, removeItem() { storageWrites++; }
   } });
   const request = { type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a' };
-  const invalid = [null, [], {}, savedImport({ version: 2 }), savedImport({ name: '' }),
-    savedImport({ name: 'x'.repeat(1025) }), savedImport({ text: '[]' }),
-    savedImport({ text: '{}', language: '' }), savedImport({ language: 'FR' }),
-    savedImport({ text: '{"EN":[]}' }), savedImport({ text: '{"EN":{"title":1}}' }),
-    savedImport({ text: '{"EN":{" padded ":"x"}}' }),
-    savedImport({ text: '{"invalid code":{}}' }),
-    savedImport({ text: JSON.stringify({ EN: { title: 'x'.repeat(20001) } }) }),
-    savedImport({ text: JSON.stringify({ EN: { ['x'.repeat(201)]: 'x' } }) }),
-    savedImport({ text: JSON.stringify(Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`en-${i}`, {}]))) }),
-    savedImport({ text: JSON.stringify({ EN: Object.fromEntries(Array.from({ length: 10001 }, (_, i) => [`k${i}`, ''])) }) }),
-    savedImport({ text: ' '.repeat(1024 * 1024 + 1) }),
-    savedImport({ text: JSON.stringify({ EN: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`k${i}`, '語'.repeat(20000)])) }) })];
+  const invalid = [null, [], {}, savedImport({ version: 1 }), savedImport({ version: 3 }),
+    { version: 1, name: 'translations.json', text: '{"EN":{"title":"Hello"}}', language: 'EN' },
+    savedImport({ name: '' }),
+    savedImport({ name: 'x'.repeat(1025) }), savedImport({ translations: [] }),
+    savedImport({ translations: {}, language: '' }), savedImport({ language: 'FR' }),
+    savedImport({ translations: { EN: [] } }), savedImport({ translations: { EN: { title: 1 } } }),
+    savedImport({ translations: { EN: { ' padded ': 'x' } } }),
+    savedImport({ translations: { 'invalid code': {} } }),
+    savedImport({ translations: { EN: { title: 'x'.repeat(20001) } } }),
+    savedImport({ translations: { EN: { ['x'.repeat(201)]: 'x' } } }),
+    savedImport({ translations: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`en-${i}`, {}])) }),
+    savedImport({ translations: { EN: Object.fromEntries(Array.from({ length: 10001 }, (_, i) => [`k${i}`, ''])) } }),
+    savedImport({ translations: { EN: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`k${i}`, '語'.repeat(20000)])) } }),
+    { ...savedImport(), lastUsedAt: 123 }];
   for (const record of invalid) {
     app.send({ ...request, record });
     assert.equal(app.messages.at(-1).ok, false);
   }
-  for (const action of ['save', 'forget']) {
+  for (const action of ['save', 'forget', 'forget-all']) {
     app.send({ ...request, action, fileId: 'file-b', record: savedImport() });
     assert.equal(app.messages.at(-1).ok, false);
   }
@@ -541,32 +557,278 @@ test('storage requests validate records and context before accessing storage', (
 
 test('corrupt saved data and storage exceptions fail without exposing storage contents', () => {
   const request = { type: 'saved-import-request', requestId: 1, action: 'load', fileId: 'file-a', record: savedImport() };
-  for (const stored of ['{', JSON.stringify(savedImport({ text: 'null' })), 'x'.repeat(6 * 1024 * 1024 + 8193)]) {
+  for (const stored of [
+    '{',
+    JSON.stringify({ version: 1, name: 'x.json', text: 'null', language: '' }),
+    JSON.stringify({ version: 2, name: 'x.json', language: 'EN', translations: { EN: { a: '1' } } }),
+    JSON.stringify({ version: 2, name: 'x.json', language: 'EN', translations: { EN: { a: '1' } }, lastUsedAt: -1 }),
+    'x'.repeat(6 * 1024 * 1024 + 8193)
+  ]) {
     const app = runtime(undefined, { localStorage: { getItem: () => stored } });
     app.send(request);
     assert.equal(app.messages.at(-1).ok, false);
     assert.equal(app.messages.at(-1).record, undefined);
   }
   const fail = () => { throw new Error('sensitive storage error'); };
-  const app = runtime(undefined, { localStorage: { getItem: fail, setItem: fail, removeItem: fail } });
-  for (const action of ['load', 'save', 'forget']) {
+  const app = runtime(undefined, { localStorage: { getItem: fail, setItem: fail, removeItem: fail, getKeys: fail } });
+  for (const action of ['load', 'save', 'forget', 'forget-all']) {
     app.send({ ...request, action });
     assert.equal(app.messages.at(-1).ok, false);
     assert.doesNotMatch(app.messages.at(-1).error, /sensitive/);
   }
 });
 
-test('storage accepts BOM, byte boundary and literal prototype keys', () => {
-  let stored;
-  const app = runtime(undefined, { localStorage: {
-    getItem: () => stored, setItem: (key, value) => { stored = value; }
-  } });
-  const text = '\uFEFF{"EN":{"__proto__":"literal","toString":"also literal"}}';
-  const record = savedImport({ text: text + ' '.repeat(1024 * 1024 - Buffer.byteLength(text)) });
+test('storage accepts byte boundary, literal prototype keys, and migrates legacy v1 BOM records', () => {
+  const { storage, localStorage } = createMockStorage();
+  const app = runtime(undefined, { localStorage });
+  const protoDict = JSON.parse('{"EN":{"__proto__":"literal","toString":"also literal"}}');
+  const maxEntries = ['"__proto__":"literal"', '"toString":"also literal"'];
+  const chunk = 'a'.repeat(20000);
+  for (let i = 0; i < 52; i++) maxEntries.push(`"p${i}":"${chunk}"`);
+  const baseJson = `{"EN":{${maxEntries.join(',')},"tail":""}}`;
+  const remaining = 1024 * 1024 - Buffer.byteLength(baseJson);
+  const maxDict = JSON.parse(`{"EN":{${maxEntries.join(',')},"tail":"${'b'.repeat(remaining)}"}}`);
+  assert.equal(Buffer.byteLength(JSON.stringify(maxDict)), 1024 * 1024);
+  const record = savedImport({ translations: maxDict });
   app.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record });
   assert.equal(app.messages.at(-1).ok, true);
   app.send({ type: 'saved-import-request', requestId: 2, action: 'load' });
-  assert.deepEqual(app.messages.at(-1).record, record);
+  const loaded = app.messages.at(-1).record;
+  assert.deepEqual(loaded, record);
+  assert.equal(Object.prototype.hasOwnProperty.call(loaded.translations.EN, '__proto__'), true);
+  assert.equal(loaded.translations.EN['__proto__'], 'literal');
+
+  // Legacy v1 record with BOM and whitespace decodes cleanly and compacts in place to v2.
+  const legacyText = '\uFEFF' + JSON.stringify(protoDict, null, 2) + ' '.repeat(2048);
+  const legacyRaw = JSON.stringify({ version: 1, name: 'legacy.json', text: legacyText, language: 'EN' });
+  storage.set('localization.saved-import.v1:file-a', legacyRaw);
+  app.send({ type: 'saved-import-request', requestId: 3, action: 'load' });
+  assert.equal(app.messages.at(-1).ok, true);
+  assert.deepEqual(app.messages.at(-1).record, {
+    version: 2, name: 'legacy.json', language: 'EN', translations: protoDict
+  });
+  const migratedRaw = storage.get('localization.saved-import.v1:file-a');
+  assert.ok(migratedRaw.length < legacyRaw.length);
+  const migrated = JSON.parse(migratedRaw);
+  assert.equal(migrated.version, 2);
+  assert.equal(Object.prototype.hasOwnProperty.call(migrated, 'text'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(migrated.translations.EN, '__proto__'), true);
+
+  // Read-only storage still succeeds on legacy v1 load even when in-place migration write fails.
+  const readOnlyApp = runtime(undefined, {
+    localStorage: {
+      getItem: () => legacyRaw,
+      setItem() { throw new Error('read-only'); }
+    }
+  });
+  readOnlyApp.send({ type: 'saved-import-request', requestId: 4, action: 'load' });
+  assert.equal(readOnlyApp.messages.at(-1).ok, true);
+  assert.deepEqual(readOnlyApp.messages.at(-1).record, {
+    version: 2, name: 'legacy.json', language: 'EN', translations: protoDict
+  });
+});
+
+test('compact v2 storage avoids double-JSON-encoding inflation on quote-heavy dictionaries', () => {
+  const { storage, localStorage } = createMockStorage();
+  const app = runtime(undefined, { localStorage });
+  const entries = {};
+  for (let i = 0; i < 400; i++) {
+    entries[`key.${i}`] = `Line "1"\nLine \\2\\ "quoted" ${i}`;
+  }
+  const translations = { EN: entries };
+  const prettyText = JSON.stringify(translations, null, 2);
+  const legacyEncodedSize = Buffer.byteLength(JSON.stringify({
+    version: 1, name: 'quotes.json', text: prettyText, language: 'EN'
+  }));
+  app.send({
+    type: 'saved-import-request',
+    requestId: 1,
+    action: 'save',
+    fileId: 'file-a',
+    record: { version: 2, name: 'quotes.json', language: 'EN', translations }
+  });
+  assert.equal(app.messages.at(-1).ok, true);
+  const storedRaw = storage.get('localization.saved-import.v1:file-a');
+  const compactSize = Buffer.byteLength(storedRaw);
+  const rawCompactDictSize = Buffer.byteLength(JSON.stringify(translations));
+  assert.ok(compactSize < rawCompactDictSize + 200,
+    `expected compact v2 overhead < 200 bytes, got ${compactSize - rawCompactDictSize}`);
+  assert.ok(compactSize < legacyEncodedSize * 0.75,
+    `expected compact v2 (${compactSize}) to be significantly smaller than legacy v1 (${legacyEncodedSize})`);
+});
+
+test('cross-file storage enforces the 1.5 MiB byte budget with true LRU eviction and preserves unrelated keys', () => {
+  const { storage, localStorage } = createMockStorage([
+    ['unrelated.plugin.setting', 'keep-me']
+  ]);
+  const makeBigRecord = (label, targetBytes) => {
+    const chunk = 'x'.repeat(10000);
+    const count = Math.floor(targetBytes / 10020);
+    const map = {};
+    for (let i = 0; i < count; i++) map[`${label}.${i}`] = chunk;
+    return { version: 2, name: `${label}.json`, language: 'EN', translations: { EN: map } };
+  };
+  const appA = runtime(undefined, { localStorage, currentFile: { id: 'file-a', pages: [] } });
+  const appB = runtime(undefined, { localStorage, currentFile: { id: 'file-b', pages: [] } });
+  const appC = runtime(undefined, { localStorage, currentFile: { id: 'file-c', pages: [] } });
+
+  // Save file-a (~600 KiB) and file-b (~600 KiB): both fit within 1.5 MiB.
+  appA.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record: makeBigRecord('a', 600 * 1024) });
+  appB.send({ type: 'saved-import-request', requestId: 2, action: 'save', fileId: 'file-b', record: makeBigRecord('b', 600 * 1024) });
+  assert.equal(appA.messages.at(-1).ok, true);
+  assert.equal(appB.messages.at(-1).ok, true);
+  assert.equal(storage.has('localization.saved-import.v1:file-a'), true);
+  assert.equal(storage.has('localization.saved-import.v1:file-b'), true);
+
+  // Loading file-a refreshes its recency so file-b becomes the LRU victim.
+  appA.send({ type: 'saved-import-request', requestId: 3, action: 'load', fileId: 'file-a' });
+  assert.equal(appA.messages.at(-1).ok, true);
+
+  // Saving file-c (~600 KiB) exceeds 1.5 MiB -> evicts file-b, keeps file-a, file-c, and unrelated key.
+  appC.send({ type: 'saved-import-request', requestId: 4, action: 'save', fileId: 'file-c', record: makeBigRecord('c', 600 * 1024) });
+  assert.equal(appC.messages.at(-1).ok, true);
+  assert.equal(storage.has('localization.saved-import.v1:file-a'), true);
+  assert.equal(storage.has('localization.saved-import.v1:file-b'), false);
+  assert.equal(storage.has('localization.saved-import.v1:file-c'), true);
+  assert.equal(storage.get('unrelated.plugin.setting'), 'keep-me');
+
+  let totalBytes = 0;
+  for (const [k, v] of storage.entries()) {
+    if (k.startsWith('localization.saved-import.v1:')) {
+      totalBytes += Buffer.byteLength(k) + Buffer.byteLength(v);
+    }
+  }
+  assert.ok(totalBytes <= 1536 * 1024, `expected total <= 1.5 MiB, got ${totalBytes}`);
+});
+
+test('cross-file storage caps file count at 20 and evicts corrupt and legacy v1 entries first', () => {
+  const { storage, localStorage } = createMockStorage([
+    ['localization.saved-import.v1:corrupt-file', '{not-json'],
+    ['localization.saved-import.v1:legacy-file', JSON.stringify({
+      version: 1, name: 'old.json', text: '{"EN":{"a":"1"}}', language: 'EN'
+    })]
+  ]);
+  for (let i = 1; i <= 20; i++) {
+    const id = `file-${String(i).padStart(2, '0')}`;
+    const app = runtime(undefined, { localStorage, currentFile: { id, pages: [] } });
+    app.send({
+      type: 'saved-import-request',
+      requestId: i,
+      action: 'save',
+      fileId: id,
+      record: savedImport({ name: `${id}.json` })
+    });
+    assert.equal(app.messages.at(-1).ok, true);
+  }
+  assert.equal(storage.size, 20);
+  assert.equal(storage.has('localization.saved-import.v1:corrupt-file'), false);
+  assert.equal(storage.has('localization.saved-import.v1:legacy-file'), false);
+  assert.equal(storage.has('localization.saved-import.v1:file-01'), true);
+  assert.equal(storage.has('localization.saved-import.v1:file-20'), true);
+
+  // Saving a 21st v2 file evicts file-01 (oldest v2).
+  const app21 = runtime(undefined, { localStorage, currentFile: { id: 'file-21', pages: [] } });
+  app21.send({
+    type: 'saved-import-request',
+    requestId: 21,
+    action: 'save',
+    fileId: 'file-21',
+    record: savedImport({ name: 'file-21.json' })
+  });
+  assert.equal(app21.messages.at(-1).ok, true);
+  assert.equal(storage.size, 20);
+  assert.equal(storage.has('localization.saved-import.v1:file-01'), false);
+  assert.equal(storage.has('localization.saved-import.v1:file-02'), true);
+  assert.equal(storage.has('localization.saved-import.v1:file-21'), true);
+});
+
+test('reopening the newest single saved file performs no redundant storage writes', () => {
+  const { storage, localStorage } = createMockStorage();
+  let writes = 0;
+  const countedStorage = {
+    ...localStorage,
+    setItem(key, value) { writes++; return localStorage.setItem(key, value); }
+  };
+  const app = runtime(undefined, { localStorage: countedStorage });
+  app.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record: savedImport() });
+  assert.equal(writes, 1);
+  app.send({ type: 'saved-import-request', requestId: 2, action: 'load' });
+  assert.equal(app.messages.at(-1).ok, true);
+  assert.equal(writes, 1, 'loading sole v2 entry should not rewrite storage');
+});
+
+test('QuotaExceededError evicts older entries to fit while non-quota errors preserve other files', () => {
+  const storage = new Map();
+  let quotaCap = 900 * 1024;
+  let forceNonQuotaError = false;
+  const totalStored = () => Array.from(storage.entries())
+    .reduce((sum, [k, v]) => sum + Buffer.byteLength(k) + Buffer.byteLength(v), 0);
+  const localStorage = {
+    getItem: key => storage.get(key) ?? null,
+    getKeys: () => Array.from(storage.keys()),
+    removeItem: key => storage.delete(key),
+    setItem(key, value) {
+      if (forceNonQuotaError) throw new Error('Storage access denied');
+      const existing = storage.has(key) ? Buffer.byteLength(key) + Buffer.byteLength(storage.get(key)) : 0;
+      const next = totalStored() - existing + Buffer.byteLength(key) + Buffer.byteLength(value);
+      if (next > quotaCap) {
+        const error = new Error('QuotaExceededError');
+        error.name = 'QuotaExceededError';
+        throw error;
+      }
+      storage.set(key, value);
+    }
+  };
+  const makeRecord = (label, bytes) => {
+    const map = {};
+    const chunk = 'y'.repeat(10000);
+    for (let i = 0; i < Math.floor(bytes / 10020); i++) map[`${label}.${i}`] = chunk;
+    return { version: 2, name: `${label}.json`, language: 'EN', translations: { EN: map } };
+  };
+  const appA = runtime(undefined, { localStorage, currentFile: { id: 'file-a', pages: [] } });
+  const appB = runtime(undefined, { localStorage, currentFile: { id: 'file-b', pages: [] } });
+  const appC = runtime(undefined, { localStorage, currentFile: { id: 'file-c', pages: [] } });
+
+  appA.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record: makeRecord('a', 400 * 1024) });
+  appB.send({ type: 'saved-import-request', requestId: 2, action: 'save', fileId: 'file-b', record: makeRecord('b', 400 * 1024) });
+  assert.equal(storage.size, 2);
+
+  // Under the 1.5 MiB plugin budget, but exceeds the 900 KiB host origin quota -> evicts file-a and succeeds.
+  appC.send({ type: 'saved-import-request', requestId: 3, action: 'save', fileId: 'file-c', record: makeRecord('c', 400 * 1024) });
+  assert.equal(appC.messages.at(-1).ok, true);
+  assert.equal(storage.has('localization.saved-import.v1:file-a'), false);
+  assert.equal(storage.has('localization.saved-import.v1:file-b'), true);
+  assert.equal(storage.has('localization.saved-import.v1:file-c'), true);
+
+  // A non-quota storage error must not evict file-b or file-c.
+  forceNonQuotaError = true;
+  const appD = runtime(undefined, { localStorage, currentFile: { id: 'file-d', pages: [] } });
+  appD.send({ type: 'saved-import-request', requestId: 4, action: 'save', fileId: 'file-d', record: savedImport() });
+  assert.equal(appD.messages.at(-1).ok, false);
+  assert.equal(storage.has('localization.saved-import.v1:file-b'), true);
+  assert.equal(storage.has('localization.saved-import.v1:file-c'), true);
+});
+
+test('forget-all clears all saved imports including corrupt entries while preserving unrelated keys', () => {
+  const { storage, localStorage } = createMockStorage([
+    ['localization.saved-import.v1:file-b', JSON.stringify({ version: 1, name: 'b.json', text: '{"EN":{}}', language: '' })],
+    ['localization.saved-import.v1:file-corrupt', '{bad'],
+    ['other.plugin.key', 'preserve-me']
+  ]);
+  const app = runtime(undefined, { localStorage });
+  app.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record: savedImport() });
+  assert.equal(storage.size, 4);
+
+  app.send({ type: 'saved-import-request', requestId: 2, action: 'forget-all', fileId: 'file-a' });
+  assert.equal(app.messages.at(-1).ok, true);
+  assert.deepEqual(Array.from(storage.entries()), [['other.plugin.key', 'preserve-me']]);
+
+  // Without getKeys, forget-all fails cleanly rather than falsely claiming all files were cleared.
+  const noKeysApp = runtime(undefined, {
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} }
+  });
+  noKeysApp.send({ type: 'saved-import-request', requestId: 3, action: 'forget-all', fileId: 'file-a' });
+  assert.equal(noKeysApp.messages.at(-1).ok, false);
 });
 
 test('applying translations for another design file performs no writes', () => {
@@ -2424,7 +2686,7 @@ test('adapter reuses a single TextEncoder across saved-import and apply validati
   });
   assert.equal(encoderCreations, 1);
 
-  const record = { version: 1, name: 'strings.json', text: '{"ES":{"login.title":"Hola"}}', language: 'ES' };
+  const record = { version: 2, name: 'strings.json', language: 'ES', translations: { ES: { 'login.title': 'Hola' } } };
   app.send({ type: 'saved-import-request', requestId: 1, action: 'save', fileId: 'file-a', record });
   assert.equal(app.messages.at(-1).ok, true);
 

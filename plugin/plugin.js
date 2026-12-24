@@ -17,24 +17,95 @@ const TRANSLATION_LIMITS = {
   maxSavedNameLength: 1024
 };
 
+const STORAGE_LIMITS = {
+  maxTotalBytes: 1536 * 1024,
+  maxSavedFiles: 20,
+  maxLegacyStoredLength: 6 * TRANSLATION_LIMITS.maxBytes + 8192,
+  maxStoredBytes: TRANSLATION_LIMITS.maxBytes + 8192,
+  maxMonotonicTimestamp: Number.MAX_SAFE_INTEGER - 1000000
+};
+
 function createTranslationValidation(ErrorType = Error) {
   const MAX_BYTES = TRANSLATION_LIMITS.maxBytes;
   const textEncoder = new TextEncoder();
 
+  function hasOwn(object, key) {
+    return Object.prototype.hasOwnProperty.call(object, key);
+  }
+
+  function utf8ByteLength(value) {
+    return textEncoder.encode(value).length;
+  }
+
+  function isValidTimestamp(value) {
+    return Number.isSafeInteger(value) && value >= 0;
+  }
+
+  function clonePlainMap(source) {
+    const copy = {};
+    for (const key of Object.keys(source)) {
+      Object.defineProperty(copy, key, {
+        value: source[key],
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
+    }
+    return copy;
+  }
+
+  function cloneTranslations(translations) {
+    const copy = {};
+    for (const language of Object.keys(translations)) {
+      Object.defineProperty(copy, language, {
+        value: clonePlainMap(translations[language]),
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
+    }
+    return copy;
+  }
+
   function validateSavedImport(record) {
     if (!record || typeof record !== "object" || Array.isArray(record)
-        || Object.keys(record).length !== 4 || record.version !== 1
-        || typeof record.name !== "string" || !record.name.length
+        || Object.keys(record).length !== 4
+        || !hasOwn(record, "version") || record.version !== 2
+        || !hasOwn(record, "name") || typeof record.name !== "string" || !record.name.length
         || record.name.length > TRANSLATION_LIMITS.maxSavedNameLength
-        || typeof record.text !== "string" || record.text.length > MAX_BYTES
-        || textEncoder.encode(record.text).length > MAX_BYTES
-        || typeof record.language !== "string"
+        || !hasOwn(record, "language") || typeof record.language !== "string"
+        || record.language.length > TRANSLATION_LIMITS.maxLanguageLength
+        || !hasOwn(record, "translations")) {
+      throw new ErrorType("Invalid saved import.");
+    }
+    validateTranslations(record.translations, record.language, true);
+    return {
+      version: 2,
+      name: record.name,
+      language: record.language,
+      translations: cloneTranslations(record.translations)
+    };
+  }
+
+  function validateLegacySavedImport(record) {
+    if (!record || typeof record !== "object" || Array.isArray(record)
+        || Object.keys(record).length !== 4
+        || !hasOwn(record, "version") || record.version !== 1
+        || !hasOwn(record, "name") || typeof record.name !== "string" || !record.name.length
+        || record.name.length > TRANSLATION_LIMITS.maxSavedNameLength
+        || !hasOwn(record, "text") || typeof record.text !== "string"
+        || record.text.length > MAX_BYTES || utf8ByteLength(record.text) > MAX_BYTES
+        || !hasOwn(record, "language") || typeof record.language !== "string"
         || record.language.length > TRANSLATION_LIMITS.maxLanguageLength) {
       throw new ErrorType("Invalid saved import.");
     }
     const data = JSON.parse(record.text.replace(/^\uFEFF/, ""));
-    validateTranslations(data, record.language, true);
-    return { version: 1, name: record.name, text: record.text, language: record.language };
+    return validateSavedImport({
+      version: 2,
+      name: record.name,
+      language: record.language,
+      translations: data
+    });
   }
 
   function validateTranslations(translations, selectedLanguage, allowEmptySelection = false) {
@@ -70,28 +141,117 @@ function createTranslationValidation(ErrorType = Error) {
       throw new ErrorType("Invalid translation dictionary.");
     }
     if (typeof serialized !== "string"
-        || textEncoder.encode(serialized).length > MAX_BYTES) {
+        || utf8ByteLength(serialized) > MAX_BYTES) {
       throw new ErrorType("Translation dictionary exceeds the 1 MiB limit.");
     }
     if (allowEmptySelection && selectedLanguage === "") return null;
     if (typeof selectedLanguage !== "string"
         || selectedLanguage.length > TRANSLATION_LIMITS.maxLanguageLength
         || !TRANSLATION_LIMITS.languageCodePattern.test(selectedLanguage)
-        || !Object.prototype.hasOwnProperty.call(translations, selectedLanguage)) {
+        || !hasOwn(translations, selectedLanguage)) {
       throw new ErrorType("Missing translations for the selected language.");
     }
     return translations[selectedLanguage];
   }
 
-  function decodeSavedImport(stored) {
-    // JSON escaping can expand a 1 MiB source up to sixfold.
-    const empty = stored === null || stored === undefined || stored === "";
-    if (!empty && (typeof stored !== "string"
-        || stored.length > 6 * MAX_BYTES + 8192)) throw new ErrorType("Invalid saved import.");
-    return empty ? null : validateSavedImport(JSON.parse(stored));
+  function encodeSavedImport(record, lastUsedAt) {
+    if (!isValidTimestamp(lastUsedAt)) throw new ErrorType("Invalid saved import.");
+    return JSON.stringify({
+      version: 2,
+      name: record.name,
+      language: record.language,
+      translations: record.translations,
+      lastUsedAt
+    });
   }
 
-  return { decodeSavedImport, validateSavedImport, validateTranslations };
+  function decodeSavedImport(stored) {
+    // Legacy v1 records double-encoded JSON text and could expand up to sixfold.
+    const empty = stored === null || stored === undefined || stored === "";
+    if (empty) return null;
+    if (typeof stored !== "string" || stored.length > STORAGE_LIMITS.maxLegacyStoredLength) {
+      throw new ErrorType("Invalid saved import.");
+    }
+    const parsed = JSON.parse(stored);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !hasOwn(parsed, "version")) {
+      throw new ErrorType("Invalid saved import.");
+    }
+    if (parsed.version === 2) {
+      if (Object.keys(parsed).length !== 5
+          || !hasOwn(parsed, "name") || !hasOwn(parsed, "language")
+          || !hasOwn(parsed, "translations")
+          || !hasOwn(parsed, "lastUsedAt") || !isValidTimestamp(parsed.lastUsedAt)
+          || utf8ByteLength(stored) > STORAGE_LIMITS.maxStoredBytes) {
+        throw new ErrorType("Invalid saved import.");
+      }
+      const record = validateSavedImport({
+        version: 2,
+        name: parsed.name,
+        language: parsed.language,
+        translations: parsed.translations
+      });
+      return { record, migrated: false, lastUsedAt: parsed.lastUsedAt };
+    }
+    if (parsed.version === 1) {
+      return { record: validateLegacySavedImport(parsed), migrated: true, lastUsedAt: 0 };
+    }
+    throw new ErrorType("Invalid saved import.");
+  }
+
+  function inspectStoredMetadata(key, raw) {
+    if (raw === null || raw === undefined || raw === "") return null;
+    const size = utf8ByteLength(key) + (typeof raw === "string" ? utf8ByteLength(raw) : 0);
+    if (typeof raw !== "string" || raw.length > STORAGE_LIMITS.maxLegacyStoredLength) {
+      return { key, size, lastUsedAt: -1, corrupt: true };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && hasOwn(parsed, "version")) {
+        if (parsed.version === 2 && Object.keys(parsed).length === 5
+            && hasOwn(parsed, "lastUsedAt") && isValidTimestamp(parsed.lastUsedAt)) {
+          return { key, size, lastUsedAt: parsed.lastUsedAt, corrupt: false };
+        }
+        if (parsed.version === 1 && Object.keys(parsed).length === 4
+            && hasOwn(parsed, "text") && typeof parsed.text === "string") {
+          return { key, size, lastUsedAt: 0, corrupt: false };
+        }
+      }
+    } catch (error) {
+      // Treat unparseable stored entries as corrupt eviction candidates.
+    }
+    return { key, size, lastUsedAt: -1, corrupt: true };
+  }
+
+  function planStorageEvictions(entries, incomingSize) {
+    const ordered = entries.slice().sort((left, right) => {
+      if (left.corrupt !== right.corrupt) return left.corrupt ? -1 : 1;
+      if (left.lastUsedAt !== right.lastUsedAt) return left.lastUsedAt - right.lastUsedAt;
+      if (left.size !== right.size) return right.size - left.size;
+      return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
+    });
+    let totalBytes = incomingSize + ordered.reduce((sum, entry) => sum + entry.size, 0);
+    let totalCount = 1 + ordered.length;
+    const evict = [];
+    let index = 0;
+    while (index < ordered.length
+        && (totalBytes > STORAGE_LIMITS.maxTotalBytes || totalCount > STORAGE_LIMITS.maxSavedFiles)) {
+      const candidate = ordered[index++];
+      evict.push(candidate);
+      totalBytes -= candidate.size;
+      totalCount -= 1;
+    }
+    return { evict, remaining: ordered.slice(index), totalBytes, totalCount };
+  }
+
+  return {
+    decodeSavedImport,
+    encodeSavedImport,
+    inspectStoredMetadata,
+    planStorageEvictions,
+    utf8ByteLength,
+    validateSavedImport,
+    validateTranslations
+  };
 }
 
 // src/rtl-metadata.js
@@ -1225,10 +1385,120 @@ let navigationRefreshQueued = false;
 let navigationTrailingPending = false;
 let navigationCooldownTimer = null;
 let contentSaveTimer = null;
+let lastStorageTimestamp = 0;
+
+function isQuotaError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.name === "QuotaExceededError" || error.code === 22 || error.code === 1014) return true;
+  return typeof error.message === "string" && /quota/i.test(error.message);
+}
+
+function listSavedImportKeys() {
+  if (typeof penpot.localStorage.getKeys !== "function") return null;
+  const keys = penpot.localStorage.getKeys();
+  if (!Array.isArray(keys)) throw new Error("Invalid storage key list.");
+  const matched = [];
+  const seen = new Set();
+  for (const key of keys) {
+    if (typeof key === "string" && key.startsWith(STORAGE_PREFIX) && !seen.has(key)) {
+      seen.add(key);
+      matched.push(key);
+    }
+  }
+  return matched;
+}
+
+function inspectSavedImportEntries(targetKey, keys) {
+  const otherEntries = [];
+  let maxTimestamp = 0;
+  for (const key of keys) {
+    let raw;
+    try {
+      raw = penpot.localStorage.getItem(key);
+    } catch (error) {
+      continue;
+    }
+    const meta = translationValidation.inspectStoredMetadata(key, raw);
+    if (!meta) continue;
+    if (!meta.corrupt && meta.lastUsedAt <= STORAGE_LIMITS.maxMonotonicTimestamp
+        && meta.lastUsedAt > maxTimestamp) {
+      maxTimestamp = meta.lastUsedAt;
+    }
+    if (key !== targetKey) otherEntries.push(meta);
+  }
+  return { otherEntries, maxTimestamp };
+}
+
+function nextStorageTimestamp(existingMax = 0) {
+  const boundedMax = existingMax <= STORAGE_LIMITS.maxMonotonicTimestamp ? existingMax : 0;
+  const candidate = Math.max(Date.now(), lastStorageTimestamp + 1, boundedMax + 1);
+  lastStorageTimestamp = Math.min(Number.MAX_SAFE_INTEGER, candidate);
+  return lastStorageTimestamp;
+}
+
+function persistSavedImport(targetKey, record) {
+  const keys = listSavedImportKeys();
+  const snapshot = keys ? inspectSavedImportEntries(targetKey, keys) : null;
+  const timestamp = nextStorageTimestamp(snapshot ? snapshot.maxTimestamp : 0);
+  const serialized = translationValidation.encodeSavedImport(record, timestamp);
+  const entrySize = translationValidation.utf8ByteLength(targetKey)
+    + translationValidation.utf8ByteLength(serialized);
+  if (entrySize > STORAGE_LIMITS.maxTotalBytes) {
+    throw new Error("Saved import exceeds storage budget.");
+  }
+  let remaining = [];
+  if (snapshot) {
+    const plan = translationValidation.planStorageEvictions(snapshot.otherEntries, entrySize);
+    for (const victim of plan.evict) {
+      penpot.localStorage.removeItem(victim.key);
+    }
+    remaining = plan.remaining;
+  }
+  let retryIndex = 0;
+  while (true) {
+    try {
+      penpot.localStorage.setItem(targetKey, serialized);
+      return;
+    } catch (error) {
+      if (!isQuotaError(error) || retryIndex >= remaining.length
+          || typeof penpot.localStorage.removeItem !== "function") {
+        throw error;
+      }
+      penpot.localStorage.removeItem(remaining[retryIndex++].key);
+    }
+  }
+}
+
+function refreshLoadedImport(targetKey, decoded, raw) {
+  if (typeof penpot.localStorage.setItem !== "function") return;
+  try {
+    const keys = listSavedImportKeys();
+    if (!decoded.migrated) {
+      if (!keys) return;
+      const snapshot = inspectSavedImportEntries(targetKey, keys);
+      if (!snapshot.otherEntries.length) return;
+      const currentSize = translationValidation.utf8ByteLength(targetKey)
+        + translationValidation.utf8ByteLength(raw);
+      const totalBytes = currentSize
+        + snapshot.otherEntries.reduce((sum, entry) => sum + entry.size, 0);
+      const totalCount = 1 + snapshot.otherEntries.length;
+      const maxOtherTimestamp = snapshot.otherEntries.reduce(
+        (max, entry) => (!entry.corrupt && entry.lastUsedAt > max ? entry.lastUsedAt : max), 0
+      );
+      const overBudget = totalBytes > STORAGE_LIMITS.maxTotalBytes
+        || totalCount > STORAGE_LIMITS.maxSavedFiles;
+      const needsTouch = decoded.lastUsedAt <= maxOtherTimestamp;
+      if (!overBudget && !needsTouch) return;
+    }
+    persistSavedImport(targetKey, decoded.record);
+  } catch (error) {
+    // Best-effort v1 compaction and LRU touch must not fail a valid load.
+  }
+}
 
 function handleSavedImport(message) {
   if (!Number.isSafeInteger(message.requestId) || message.requestId < 1
-      || !["load", "save", "forget"].includes(message.action)) return;
+      || !["load", "save", "forget", "forget-all"].includes(message.action)) return;
   const reply = {
     type: "saved-import-result", requestId: message.requestId, action: message.action
   };
@@ -1241,12 +1511,29 @@ function handleSavedImport(message) {
     }
     const key = STORAGE_PREFIX + fileId;
     if (message.action === "load") {
-      reply.record = translationValidation.decodeSavedImport(penpot.localStorage.getItem(key));
+      const raw = penpot.localStorage.getItem(key);
+      const decoded = translationValidation.decodeSavedImport(raw);
+      reply.record = decoded ? decoded.record : null;
+      if (decoded) refreshLoadedImport(key, decoded, raw);
     } else if (message.action === "save") {
       const record = translationValidation.validateSavedImport(message.record);
-      penpot.localStorage.setItem(key, JSON.stringify(record));
-    } else {
+      persistSavedImport(key, record);
+    } else if (message.action === "forget") {
       penpot.localStorage.removeItem(key);
+    } else {
+      const keys = listSavedImportKeys();
+      if (!keys) throw new Error("Cannot enumerate saved imports.");
+      const targets = new Set(keys);
+      targets.add(key);
+      let removeFailed = false;
+      for (const savedKey of targets) {
+        try {
+          penpot.localStorage.removeItem(savedKey);
+        } catch (error) {
+          removeFailed = true;
+        }
+      }
+      if (removeFailed) throw new Error("Cannot clear all saved imports.");
     }
     reply.ok = true;
   } catch (error) {

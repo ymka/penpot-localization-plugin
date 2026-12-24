@@ -73,10 +73,120 @@ let navigationRefreshQueued = false;
 let navigationTrailingPending = false;
 let navigationCooldownTimer = null;
 let contentSaveTimer = null;
+let lastStorageTimestamp = 0;
+
+function isQuotaError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.name === "QuotaExceededError" || error.code === 22 || error.code === 1014) return true;
+  return typeof error.message === "string" && /quota/i.test(error.message);
+}
+
+function listSavedImportKeys() {
+  if (typeof penpot.localStorage.getKeys !== "function") return null;
+  const keys = penpot.localStorage.getKeys();
+  if (!Array.isArray(keys)) throw new Error("Invalid storage key list.");
+  const matched = [];
+  const seen = new Set();
+  for (const key of keys) {
+    if (typeof key === "string" && key.startsWith(STORAGE_PREFIX) && !seen.has(key)) {
+      seen.add(key);
+      matched.push(key);
+    }
+  }
+  return matched;
+}
+
+function inspectSavedImportEntries(targetKey, keys) {
+  const otherEntries = [];
+  let maxTimestamp = 0;
+  for (const key of keys) {
+    let raw;
+    try {
+      raw = penpot.localStorage.getItem(key);
+    } catch (error) {
+      continue;
+    }
+    const meta = translationValidation.inspectStoredMetadata(key, raw);
+    if (!meta) continue;
+    if (!meta.corrupt && meta.lastUsedAt <= STORAGE_LIMITS.maxMonotonicTimestamp
+        && meta.lastUsedAt > maxTimestamp) {
+      maxTimestamp = meta.lastUsedAt;
+    }
+    if (key !== targetKey) otherEntries.push(meta);
+  }
+  return { otherEntries, maxTimestamp };
+}
+
+function nextStorageTimestamp(existingMax = 0) {
+  const boundedMax = existingMax <= STORAGE_LIMITS.maxMonotonicTimestamp ? existingMax : 0;
+  const candidate = Math.max(Date.now(), lastStorageTimestamp + 1, boundedMax + 1);
+  lastStorageTimestamp = Math.min(Number.MAX_SAFE_INTEGER, candidate);
+  return lastStorageTimestamp;
+}
+
+function persistSavedImport(targetKey, record) {
+  const keys = listSavedImportKeys();
+  const snapshot = keys ? inspectSavedImportEntries(targetKey, keys) : null;
+  const timestamp = nextStorageTimestamp(snapshot ? snapshot.maxTimestamp : 0);
+  const serialized = translationValidation.encodeSavedImport(record, timestamp);
+  const entrySize = translationValidation.utf8ByteLength(targetKey)
+    + translationValidation.utf8ByteLength(serialized);
+  if (entrySize > STORAGE_LIMITS.maxTotalBytes) {
+    throw new Error("Saved import exceeds storage budget.");
+  }
+  let remaining = [];
+  if (snapshot) {
+    const plan = translationValidation.planStorageEvictions(snapshot.otherEntries, entrySize);
+    for (const victim of plan.evict) {
+      penpot.localStorage.removeItem(victim.key);
+    }
+    remaining = plan.remaining;
+  }
+  let retryIndex = 0;
+  while (true) {
+    try {
+      penpot.localStorage.setItem(targetKey, serialized);
+      return;
+    } catch (error) {
+      if (!isQuotaError(error) || retryIndex >= remaining.length
+          || typeof penpot.localStorage.removeItem !== "function") {
+        throw error;
+      }
+      penpot.localStorage.removeItem(remaining[retryIndex++].key);
+    }
+  }
+}
+
+function refreshLoadedImport(targetKey, decoded, raw) {
+  if (typeof penpot.localStorage.setItem !== "function") return;
+  try {
+    const keys = listSavedImportKeys();
+    if (!decoded.migrated) {
+      if (!keys) return;
+      const snapshot = inspectSavedImportEntries(targetKey, keys);
+      if (!snapshot.otherEntries.length) return;
+      const currentSize = translationValidation.utf8ByteLength(targetKey)
+        + translationValidation.utf8ByteLength(raw);
+      const totalBytes = currentSize
+        + snapshot.otherEntries.reduce((sum, entry) => sum + entry.size, 0);
+      const totalCount = 1 + snapshot.otherEntries.length;
+      const maxOtherTimestamp = snapshot.otherEntries.reduce(
+        (max, entry) => (!entry.corrupt && entry.lastUsedAt > max ? entry.lastUsedAt : max), 0
+      );
+      const overBudget = totalBytes > STORAGE_LIMITS.maxTotalBytes
+        || totalCount > STORAGE_LIMITS.maxSavedFiles;
+      const needsTouch = decoded.lastUsedAt <= maxOtherTimestamp;
+      if (!overBudget && !needsTouch) return;
+    }
+    persistSavedImport(targetKey, decoded.record);
+  } catch (error) {
+    // Best-effort v1 compaction and LRU touch must not fail a valid load.
+  }
+}
 
 function handleSavedImport(message) {
   if (!Number.isSafeInteger(message.requestId) || message.requestId < 1
-      || !["load", "save", "forget"].includes(message.action)) return;
+      || !["load", "save", "forget", "forget-all"].includes(message.action)) return;
   const reply = {
     type: "saved-import-result", requestId: message.requestId, action: message.action
   };
@@ -89,12 +199,29 @@ function handleSavedImport(message) {
     }
     const key = STORAGE_PREFIX + fileId;
     if (message.action === "load") {
-      reply.record = translationValidation.decodeSavedImport(penpot.localStorage.getItem(key));
+      const raw = penpot.localStorage.getItem(key);
+      const decoded = translationValidation.decodeSavedImport(raw);
+      reply.record = decoded ? decoded.record : null;
+      if (decoded) refreshLoadedImport(key, decoded, raw);
     } else if (message.action === "save") {
       const record = translationValidation.validateSavedImport(message.record);
-      penpot.localStorage.setItem(key, JSON.stringify(record));
-    } else {
+      persistSavedImport(key, record);
+    } else if (message.action === "forget") {
       penpot.localStorage.removeItem(key);
+    } else {
+      const keys = listSavedImportKeys();
+      if (!keys) throw new Error("Cannot enumerate saved imports.");
+      const targets = new Set(keys);
+      targets.add(key);
+      let removeFailed = false;
+      for (const savedKey of targets) {
+        try {
+          penpot.localStorage.removeItem(savedKey);
+        } catch (error) {
+          removeFailed = true;
+        }
+      }
+      if (removeFailed) throw new Error("Cannot clear all saved imports.");
     }
     reply.ok = true;
   } catch (error) {

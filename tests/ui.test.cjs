@@ -29,7 +29,7 @@ test('HTML loads its UI stylesheet and script from the same directory at the roo
 async function ui(data, options = {}) {
   const elements = new Map();
   for (const id of ['language', 'scope', 'status', 'translation-file', 'choose-file', 'source',
-    'apply', 'restore', 'forget', 'remember-status', 'switch-direction',
+    'apply', 'restore', 'forget', 'forget-all', 'remember-status', 'switch-direction',
     'target-direction', 'direction-choice', 'direction-status']) {
     const classes = new Set();
     elements.set(id, { value: id === 'scope' ? defaultScope : '', disabled: false,
@@ -126,7 +126,8 @@ async function ui(data, options = {}) {
     localStorage: options.localStorage || {
       getItem: key => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
-      removeItem: key => storage.delete(key)
+      removeItem: key => storage.delete(key),
+      getKeys: () => Array.from(storage.keys())
     },
     ui: { open() {}, onMessage(fn) { receive = fn; }, sendMessage(data) {
       if (options.holdReplies && data.type === 'saved-import-result') options.holdReplies.push(data);
@@ -697,8 +698,12 @@ test('startup locks controls and ignores foreign or stale storage replies', asyn
 });
 
 test('invalid stored data and malformed load replies restore controls without using the dictionary', async () => {
-  for (const record of [null, { version: 1, name: 'x', text: '{"EN":{}}', language: 'FR' },
-    { version: 1, name: 'x', text: ' '.repeat(1024 * 1024 + 1), language: '' }]) {
+  for (const record of [
+    null,
+    { version: 1, name: 'x', text: '{"EN":{}}', language: 'EN' },
+    { version: 2, name: 'x', language: 'FR', translations: { EN: {} } },
+    { version: 2, name: 'x', language: '', translations: { EN: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`k${i}`, '語'.repeat(20000)])) } }
+  ]) {
     const replies = [];
     const app = await ui(undefined, { holdReplies: replies });
     app.events.message({ source: app.parent, origin: app.parentOrigin, data: { ...replies[0], record, ok: record === null ? 'yes' : true } });
@@ -711,6 +716,7 @@ test('invalid stored data and malformed load replies restore controls without us
   const app = await ui(undefined, { storage });
   assert.match(app.elements.get('remember-status').textContent, /invalid data/);
   assert.equal(app.elements.get('forget').disabled, false);
+  assert.equal(app.elements.get('forget-all').disabled, false);
   app.elements.get('forget').listeners.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(storage.size, 0);
@@ -2048,6 +2054,7 @@ test('HTML preserves file button accessible name, limits live regions, and style
   assert.doesNotMatch(html, /<[^>]*\bid="source"[^>]*(?:role="status"|aria-live=)/);
   assert.doesNotMatch(html, /<[^>]*\bid="direction-status"[^>]*(?:role="status"|aria-live=)/);
   assert.match(html, /<button id="forget"[^>]*aria-describedby="remember-status"/);
+  assert.match(html, /<button id="forget-all"[^>]*aria-describedby="remember-status"/);
 
   const app = await ui();
   assert.equal(app.elements.get('choose-file').textContent, 'Choose JSON file…');
@@ -2206,7 +2213,7 @@ test('shipped plugin/ui.js runs in strict mode without leaking top-level globals
   const uiCode = readFileSync(path.join(pluginDirectory, scriptSource), 'utf8');
   const elements = new Map();
   for (const id of ['language', 'scope', 'status', 'translation-file', 'choose-file', 'source',
-    'apply', 'restore', 'forget', 'remember-status', 'switch-direction',
+    'apply', 'restore', 'forget', 'forget-all', 'remember-status', 'switch-direction',
     'target-direction', 'direction-choice', 'direction-status']) {
     elements.set(id, {
       value: id === 'scope' ? defaultScope : '',
@@ -2446,13 +2453,17 @@ test('saved-import loading parses and encodes JSON once on the UI side and reuse
   assert.equal(encoderCreations, 1);
   assert.equal(decoderCreations, 1);
   assert.equal(encodeCalls, 1, 'saved-import loading should encode JSON text only once');
-  assert.equal(jsonParseCalls, 1, 'saved-import loading should parse JSON text only once');
+  assert.equal(jsonParseCalls, 0, 'compact v2 saved-import loading avoids redundant UI JSON.parse');
   assert.equal(decodeCalls, 0);
   assert.equal(app.elements.get('language').value, 'ckb');
   assert.deepEqual(
     app.elements.get('language').children.slice(1).map(option => [option.value, option.text]),
     [['EN', 'English (EN)'], ['ckb', 'Central Kurdish (ckb)']]
   );
+  // Legacy v1 entry in storage is compacted to v2 on load.
+  const compacted = JSON.parse(storage.get('localization.saved-import.v1:file-a'));
+  assert.equal(compacted.version, 2);
+  assert.equal(Object.prototype.hasOwnProperty.call(compacted, 'text'), false);
 
   // Subsequent imports (including recovery after a fatal UTF-8 decode error) reuse the same instances.
   await importFile(app, new Uint8Array([0xff, 0xfe]));
@@ -2466,7 +2477,7 @@ test('saved-import loading parses and encodes JSON once on the UI side and reuse
   assert.equal(decoderCreations, 1);
   assert.equal(decodeCalls, 2);
   assert.equal(encodeCalls, 2);
-  assert.equal(jsonParseCalls, 2);
+  assert.equal(jsonParseCalls, 1);
   assert.deepEqual(
     app.elements.get('language').children.slice(1).map(option => [option.value, option.text]),
     [['DE', 'German (DE)']]
@@ -2552,7 +2563,7 @@ test('standalone top-level execution is rejected with a clear status and never p
   assert.doesNotMatch(app.elements.get('remember-status').textContent, /Loading/);
   assert.equal(app.elements.get('direction-status').textContent, 'Direction is unavailable.');
   for (const id of ['translation-file', 'choose-file', 'language', 'scope', 'apply',
-    'restore', 'forget', 'switch-direction', 'target-direction']) {
+    'restore', 'forget', 'forget-all', 'switch-direction', 'target-direction']) {
     assert.equal(app.elements.get(id).disabled, true, `${id} should be disabled standalone`);
   }
 
@@ -2790,4 +2801,80 @@ test('HTML defines a strict document CSP without unsafe-inline, no inline styles
   assert.doesNotMatch(html, /<style\b/i, 'Inline <style> blocks should be extracted to ui.css');
   assert.doesNotMatch(html, /\sstyle=/i, 'Inline style attributes violate strict style-src');
   assert.match(html, /<meta\s+name="referrer"\s+content="no-referrer">/);
+});
+
+test('UI imports store compact v2 records, enforce cross-file LRU eviction, and reload cleanly', async () => {
+  const storage = new Map();
+  const makeBigDict = (label, bytes) => {
+    const chunk = 'z'.repeat(10000);
+    const map = {};
+    for (let i = 0; i < Math.floor(bytes / 10020); i++) map[`${label}.${i}`] = chunk;
+    return { EN: map };
+  };
+  const appA = await ui(undefined, { storage, fileId: 'file-a' });
+  const prettyA = JSON.stringify(makeBigDict('a', 600 * 1024), null, 2);
+  await importFile(appA, prettyA, { name: 'a.json' });
+  const storedA = storage.get('localization.saved-import.v1:file-a');
+  assert.ok(Buffer.byteLength(storedA) < Buffer.byteLength(prettyA),
+    'compact v2 storage should be smaller than pretty-printed source JSON');
+  assert.equal(JSON.parse(storedA).version, 2);
+
+  const appB = await ui(undefined, { storage, fileId: 'file-b' });
+  await importFile(appB, JSON.stringify(makeBigDict('b', 600 * 1024)), { name: 'b.json' });
+
+  // Reopen file-a so it is most recently used, then import into file-c to trigger LRU eviction of file-b.
+  const reopenedA = await ui(undefined, { storage, fileId: 'file-a' });
+  assert.equal(reopenedA.elements.get('source').textContent, 'Source: a.json (saved copy)');
+
+  const appC = await ui(undefined, { storage, fileId: 'file-c' });
+  await importFile(appC, JSON.stringify(makeBigDict('c', 600 * 1024)), { name: 'c.json' });
+  assert.equal(storage.has('localization.saved-import.v1:file-a'), true);
+  assert.equal(storage.has('localization.saved-import.v1:file-b'), false);
+  assert.equal(storage.has('localization.saved-import.v1:file-c'), true);
+});
+
+test('Forget all saved files clears every design file copy, preserves unrelated keys, and handles failures safely', async () => {
+  const storage = new Map([['unrelated.key', 'keep']]);
+  const appA = await ui(dictionary, { storage, fileId: 'file-a' });
+  await ui({ JA: { title: 'こんにちは' } }, { storage, fileId: 'file-b' });
+  assert.equal(storage.size, 3);
+
+  appA.elements.get('forget-all').listeners.click();
+  assert.equal(appA.elements.get('forget-all').disabled, true);
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.deepEqual(Array.from(storage.entries()), [['unrelated.key', 'keep']]);
+  assert.equal(appA.elements.get('language').disabled, true);
+  assert.equal(appA.elements.get('source').textContent, 'Source: no file selected');
+  assert.equal(appA.elements.get('choose-file').textContent, 'Choose JSON file…');
+  assert.match(appA.elements.get('remember-status').textContent, /No saved files in this browser/);
+  assert.match(appA.elements.get('status').textContent, /All saved files in this browser forgotten/);
+  assert.equal(appA.postedMessages.at(-1).message.action, 'forget-all');
+  assert.equal(appA.postedMessages.at(-1).targetOrigin, 'https://design.penpot.app');
+
+  // Reopening both files sees no saved dictionary.
+  const reopenedA = await ui(undefined, { storage, fileId: 'file-a' });
+  const reopenedB = await ui(undefined, { storage, fileId: 'file-b' });
+  assert.equal(reopenedA.elements.get('language').disabled, true);
+  assert.equal(reopenedB.elements.get('language').disabled, true);
+
+  // Failed forget-all retains the active import, releases controls, and allows retrying.
+  const options = { storage, fileId: 'file-a' };
+  const retryApp = await ui(dictionary, options);
+  retryApp.elements.get('language').value = 'EN';
+  retryApp.elements.get('language').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  options.failStorageSend = 'forget-all';
+  assert.doesNotThrow(() => retryApp.elements.get('forget-all').listeners.click());
+  for (const id of ['translation-file', 'choose-file', 'language', 'scope', 'apply', 'forget', 'forget-all']) {
+    assert.equal(retryApp.elements.get(id).disabled, false);
+  }
+  assert.equal(retryApp.elements.get('language').value, 'EN');
+  assert.match(retryApp.elements.get('remember-status').textContent, /Saved copies were not cleared/);
+  assert.doesNotMatch(retryApp.elements.get('remember-status').textContent, /SANITIZED/);
+  options.failStorageSend = null;
+  retryApp.elements.get('forget-all').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(Array.from(storage.entries()), [['unrelated.key', 'keep']]);
+  assert.equal(retryApp.elements.get('language').disabled, true);
 });

@@ -12,6 +12,8 @@ select, button { border: 1px solid light-dark(#bcc1cb, #60646d); background: lig
 .select-control svg { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); pointer-events: none; }
 .select-control select:disabled + svg { opacity: 0.55; }
 button { margin-top: 10px; cursor: pointer; }
+.button-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.button-row button { flex: 1 1 140px; margin-top: 0; }
 #apply { background: light-dark(#315bce, #9ab7ff); border-color: light-dark(#315bce, #9ab7ff); color: light-dark(#fff, #111a2e); font-weight: 600; }
 #restore { font-weight: 600; }
 #direction-status { margin-bottom: 0; }
