@@ -11,7 +11,7 @@ You need a local copy of this repository, Python 3.14+, and a browser with acces
 3. Open a disposable Penpot design, then open Plugin Manager from its toolbar or menu.
 4. Install using `http://localhost:4400/manifest.json` and launch **Penpot Localization**.
 
-Keep the terminal running while using the plugin. Stop the server with **Ctrl+C** when finished. The server binds to loopback and serves only the four runtime files in [`plugin/`](plugin/) at the URL root. The browser reads translations through the file picker.
+Keep the terminal running while using the plugin. Stop the server with **Ctrl+C** when finished. The server binds to loopback and serves only the five runtime files in [`plugin/`](plugin/) at the URL root. The browser reads translations through the file picker.
 
 ## Prepare and switch text
 
@@ -90,17 +90,23 @@ Storage failures (cleared, denied, or full browser storage) are reported separat
 
 ## Hosting
 
-Serve the contents of [`plugin/`](plugin/) together in one directory on a static HTTPS host, then install the plugin using that directory's `manifest.json` URL. Relative asset URLs work under a static subpath.
+Serve the five runtime files in [`plugin/`](plugin/) (`manifest.json`, `plugin.js`, `index.html`, `ui.css`, and `ui.js`) together in one directory on a static HTTPS host with explicit UTF-8 `Content-Type` headers, then install the plugin using that directory's `manifest.json` URL. Relative asset URLs work under a static subpath.
 
-For Penpot Cloud deployments, configure your static host to send this HTTP response header on `index.html` (or all plugin responses):
+Configure your static host (for example CloudFront/S3, Cloudflare Pages, or nginx) to send these HTTP response headers on the plugin assets:
 
-```http
-Content-Security-Policy: frame-ancestors https://design.penpot.app;
-```
+| Header | Recommended value (Penpot Cloud) | Purpose |
+| --- | --- | --- |
+| `Access-Control-Allow-Origin` | `https://design.penpot.app` (or `*` for public multi-instance hosting) | Required for Penpot to fetch `manifest.json` and `plugin.js` cross-origin during install and launch. |
+| `Cross-Origin-Resource-Policy` | `cross-origin` | Allows Penpot to load the plugin iframe and assets across origins under CORP/isolation checks. |
+| `X-Content-Type-Options` | `nosniff` | Prevents browsers from MIME-sniffing script, stylesheet, HTML, or JSON responses. |
+| `Referrer-Policy` | `no-referrer` | Prevents sending referrer URLs on plugin requests (reinforcing `<meta name="referrer">` in `index.html`). |
+| `Content-Security-Policy` | `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors https://design.penpot.app;` | Enforces zero-network, no-inline-script/style execution and restricts which Penpot origin may frame `index.html`. |
+| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` | Keeps plugin assets on HTTPS once visited (enable `includeSubDomains` only if all subdomains serve HTTPS). |
+| `Cache-Control` | `no-cache` (with `ETag` or `Last-Modified`) | Revalidates unhashed asset filenames (`manifest.json`, `plugin.js`, `index.html`, `ui.css`, `ui.js`) so updates do not serve mismatched UI and adapter versions. |
 
-Browsers ignore `frame-ancestors` inside `<meta>` tags, so this restriction must be configured as an HTTP header.
+`plugin/index.html` also includes a matching document `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`) as a defense-in-depth fallback. Because browsers ignore `frame-ancestors` inside `<meta>` tags, framing restrictions must be configured via the HTTP `Content-Security-Policy` header (at minimum on `index.html`, or on all plugin responses).
 
-If you need to support self-hosted Penpot deployments, list those exact HTTPS Penpot origins explicitly (for example, `Content-Security-Policy: frame-ancestors https://design.penpot.app https://penpot.example.com;`). Omitting `frame-ancestors` or using a wildcard (`*` or `https:`) is an explicit security tradeoff: while the plugin UI rejects standalone top-level execution, validates and pins the first accepted parent origin, and scopes subsequent `postMessage` calls to that pinned origin, any HTTPS page allowed to frame `index.html` could still forge the initial handshake and receive a translation file that a user selects inside that framed page.
+If you need to support self-hosted Penpot deployments, list those exact HTTPS Penpot origins explicitly in `frame-ancestors` (for example, `frame-ancestors https://design.penpot.app https://penpot.example.com;`) and reflect an allowlisted origin in `Access-Control-Allow-Origin` (with `Vary: Origin`) or use `*` for public cross-instance CORS. Omitting `frame-ancestors` or using a wildcard (`*` or `https:`) is an explicit security tradeoff: while the plugin UI rejects standalone top-level execution, validates and pins the first accepted parent origin, and scopes subsequent `postMessage` calls to that pinned origin, any HTTPS page allowed to frame `index.html` could still forge the initial handshake and receive a translation file that a user selects inside that framed page.
 
 ## Development
 

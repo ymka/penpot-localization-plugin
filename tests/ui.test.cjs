@@ -5,16 +5,22 @@ const vm = require('node:vm');
 const path = require('node:path');
 const pluginDirectory = path.join(__dirname, '..', 'plugin');
 const html = readFileSync(path.join(pluginDirectory, 'index.html'), 'utf8');
+const stylesheetHref = html.match(/<link\s+rel="stylesheet"\s+href="([^"]+)">/)?.[1];
 const scriptSource = html.match(/<script src="([^"]+)"><\/script>\s*<\/body>/)?.[1];
 const pluginScript = readFileSync(path.join(pluginDirectory, 'plugin.js'), 'utf8');
 const scopeHtml = html.match(/<select id="scope">([\s\S]*?)<\/select>/)[1];
 const defaultScope = scopeHtml.match(/<option value="([^"]+)" selected>/)[1];
 let nextFixtureId = 0;
 
-test('HTML loads its UI script from the same directory at the root and under a static subpath', () => {
+test('HTML loads its UI stylesheet and script from the same directory at the root and under a static subpath', () => {
+  assert.ok(stylesheetHref, 'Expected an external stylesheet link in the document head');
   assert.ok(scriptSource, 'Expected a classic external script at the end of the body');
+  const css = readFileSync(path.join(pluginDirectory, stylesheetHref), 'utf8');
+  assert.ok(css.trim().length > 0, 'Expected non-empty UI stylesheet');
   for (const directory of ['/', '/penpot-localization-plugin/plugin/']) {
     const htmlUrl = new URL(`${directory}index.html`, 'https://example.test');
+    assert.equal(new URL(stylesheetHref, htmlUrl).href,
+      `https://example.test${directory}ui.css`);
     assert.equal(new URL(scriptSource, htmlUrl).href,
       `https://example.test${directory}ui.js`);
   }
@@ -2768,13 +2774,20 @@ test('failed storage load with valid fileId still pins parentOrigin; missing fil
   assert.equal(noFile.postedMessages.length, 1);
 });
 
-test('HTML defines a restrictive document CSP and no-referrer policy without ineffective meta frame-ancestors', () => {
+test('HTML defines a strict document CSP without unsafe-inline, no inline styles, and no-referrer without meta frame-ancestors', () => {
   const csp = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)">/)?.[1];
   assert.ok(csp, 'Expected document Content-Security-Policy meta tag');
   assert.match(csp, /\bdefault-src 'none'/);
   assert.match(csp, /\bscript-src 'self'/);
+  assert.match(csp, /\bstyle-src 'self'/);
+  assert.match(csp, /\bconnect-src 'none'/);
+  assert.match(csp, /\bobject-src 'none'/);
   assert.match(csp, /\bbase-uri 'none'/);
+  assert.match(csp, /\bform-action 'none'/);
+  assert.doesNotMatch(csp, /'unsafe-inline'|'unsafe-eval'/);
   assert.doesNotMatch(csp, /\bframe-ancestors\b/,
     'frame-ancestors is ignored in <meta> and must be configured as an HTTP header');
+  assert.doesNotMatch(html, /<style\b/i, 'Inline <style> blocks should be extracted to ui.css');
+  assert.doesNotMatch(html, /\sstyle=/i, 'Inline style attributes violate strict style-src');
   assert.match(html, /<meta\s+name="referrer"\s+content="no-referrer">/);
 });

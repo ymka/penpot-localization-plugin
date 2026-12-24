@@ -17,6 +17,7 @@ EXPECTED_MIME_TYPES = {
     "manifest.json": b"application/json; charset=utf-8",
     "plugin.js": b"text/javascript; charset=utf-8",
     "index.html": b"text/html; charset=utf-8",
+    "ui.css": b"text/css; charset=utf-8",
     "ui.js": b"text/javascript; charset=utf-8",
 }
 
@@ -62,6 +63,9 @@ class ServerTests(unittest.TestCase):
                     b"Access-Control-Allow-Methods: GET, HEAD, OPTIONS", headers
                 )
                 self.assertIn(b"Cache-Control: no-store", headers)
+                self.assertIn(b"Cross-Origin-Resource-Policy: cross-origin", headers)
+                self.assertIn(b"Referrer-Policy: no-referrer", headers)
+                self.assertIn(b"X-Content-Type-Options: nosniff", headers)
                 self.assertEqual(body, (plugin_directory / asset).read_bytes())
 
     def test_explicit_mime_types_override_platform_mimetypes(self):
@@ -166,6 +170,7 @@ class ServerTests(unittest.TestCase):
         self.assertIn(b"200 OK", headers)
         self.assertIn(b"Content-type: application/json; charset=utf-8", headers)
         self.assertIn(b"Access-Control-Allow-Methods: GET, HEAD, OPTIONS", headers)
+        self.assertIn(b"X-Content-Type-Options: nosniff", headers)
         self.assertEqual(body, b"")
 
         headers, body = request("/manifest.json", "OPTIONS")

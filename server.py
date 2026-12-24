@@ -7,7 +7,7 @@ from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parent / "plugin"
-ASSETS = {"manifest.json", "plugin.js", "index.html", "ui.js"}
+ASSETS = {"manifest.json", "plugin.js", "index.html", "ui.css", "ui.js"}
 
 
 class PluginHTTPServer(ThreadingHTTPServer):
@@ -20,6 +20,7 @@ class PluginHTTPServer(ThreadingHTTPServer):
 class PluginHandler(SimpleHTTPRequestHandler):
     extensions_map = {
         **SimpleHTTPRequestHandler.extensions_map,
+        ".css": "text/css; charset=utf-8",
         ".html": "text/html; charset=utf-8",
         ".js": "text/javascript; charset=utf-8",
         ".json": "application/json; charset=utf-8",
@@ -62,6 +63,8 @@ class PluginHandler(SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "*")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
     def do_OPTIONS(self):

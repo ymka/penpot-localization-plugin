@@ -24,7 +24,7 @@ Run every check relevant to the change and record pass/fail alongside Penpot and
 
 1. **Plugin loading & subpath compatibility**
    - Verify the plugin opens cleanly from `http://localhost:4400/manifest.json` with no unexpected console/network errors.
-   - If runtime assets or `plugin/manifest.json` changed, also verify loading from a static HTTPS subpath (relative `./ui.js` and `plugin.js` resolution).
+   - If runtime assets or `plugin/manifest.json` changed, also verify loading from a static HTTPS subpath (relative `./ui.css`, `./ui.js`, and `plugin.js` resolution).
 2. **Text translation & rich-text preservation**
    - Tag at least two text layers `i18n.<key>` (including repeated keys and a missing key), plus one untagged text layer and one mixed-style (rich-text) tagged layer.
    - Verify language switching updates matching tagged layers immediately, leaves untagged/missing-key/mixed-style layers unchanged, and reports skipped/missing items cleanly.
