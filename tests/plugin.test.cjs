@@ -3039,3 +3039,301 @@ test('startup handshake rejects missing or mismatched protocolVersion and blocks
   assert.equal(noFileApp.messages.at(-1).protocolVersion, 1);
   assert.match(noFileApp.messages.at(-1).error, /Open the intended design file/);
 });
+
+test('missing key payload is capped to 20 sorted entries with 40-codepoint truncation and accurate missingTotal', () => {
+  const longAscii = `a_${'x'.repeat(80)}`;
+  const longEmoji = `b_${'😀'.repeat(45)}`;
+  const exact40 = `c_${'y'.repeat(38)}`;
+  const shortKeys = Array.from({ length: 22 }, (_, index) => `k${String(index + 1).padStart(2, '0')}`);
+  // Include duplicates of long keys to confirm deduplication happens before capping/counting.
+  const allKeys = [longAscii, longAscii, longEmoji, exact40, ...shortKeys];
+  const layers = allKeys.map(key => text(`i18n.${key}`, 'Original'));
+  const app = runtime([page(...layers)]);
+  const result = app.apply({ language: 'EN', translations: { EN: {} } });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.tagged, allKeys.length);
+  assert.equal(result.changed, 0);
+  assert.equal(result.missingTotal, 25);
+  assert.equal(result.missing.length, 20);
+  assert.equal(result.missing[0], `${longAscii.slice(0, 40)}…`);
+  assert.equal(result.missing[1], `b_${'😀'.repeat(38)}…`);
+  assert.equal(result.missing[2], exact40);
+  assert.deepEqual(result.missing.slice(3), shortKeys.slice(0, 17));
+  assert.ok(result.missing.every(token => !/[\uD800-\uDFFF]/.test(token.replace(/\p{Extended_Pictographic}/gu, ''))));
+  assert.ok(layers.every(layer => layer.characters === 'Original'));
+  assert.equal(app.history.length, 0);
+});
+
+test('collectMirroredLayout guards cyclic child links, duplicate references, and excessive nesting depth', async () => {
+  // 1. Direct parent-child cycle (board -> child -> board) fails only the cyclic page with zero writes.
+  {
+    const rootShape = { id: 'root-cycle-1' };
+    const child = withPluginData({ id: 'child-1', x: 10, width: 20, constraintsHorizontal: 'left', children: [] });
+    const board = withPluginData({ id: 'board-1', x: 0, width: 100, parent: rootShape, children: [child] });
+    child.parent = board;
+    child.children.push(board);
+    const label = rtlText('i18n.title');
+    label.parent = board;
+    const cyclicPage = {
+      id: 'cyclic-page', root: rootShape,
+      findShapes(criteria) {
+        if (!criteria) return [board, child, label];
+        if (criteria.type === 'text') return [label];
+        if (criteria.type === 'board') return [board];
+        return [];
+      },
+      getShapeById(id) { return [board, child, label].find(shape => shape.id === id) || null; }
+    };
+    const healthyLayer = rtlText('i18n.other');
+    const healthyPage = page(healthyLayer);
+    const app = runtime([cyclicPage, healthyPage]);
+    const result = await app.switchDirection('rtl', { scope: 'file' });
+    assert.equal(result.ok, true);
+    assert.equal(result.failedPages, 1);
+    assert.equal(result.mirrored, 0);
+    assert.equal(result.styled, 1);
+    assert.equal(child.x, 10, 'cyclic page shapes must remain untouched');
+    assert.equal(label.direction, 'ltr', 'cyclic page text must remain untouched');
+    assert.equal(healthyLayer.direction, 'rtl', 'healthy page still succeeds in file scope');
+    assert.ok(app.errors.some(args => args[0] === 'Cannot inspect page layout.'));
+  }
+
+  // 2. Indirect cycle (board -> a -> b -> a) and duplicate child references fail cleanly with zero writes.
+  for (const mode of ['indirect-cycle', 'duplicate-child']) {
+    const rootShape = { id: `root-${mode}` };
+    const a = withPluginData({ id: `a-${mode}`, x: 10, width: 20, constraintsHorizontal: 'left', children: [] });
+    const b = withPluginData({ id: `b-${mode}`, x: 15, width: 10, constraintsHorizontal: 'left', children: [] });
+    const board = withPluginData({
+      id: `board-${mode}`, x: 0, width: 100, parent: rootShape,
+      children: mode === 'indirect-cycle' ? [a] : [a, a]
+    });
+    a.parent = board;
+    if (mode === 'indirect-cycle') {
+      a.children.push(b);
+      b.parent = a;
+      b.children.push(a);
+    }
+    const shapes = mode === 'indirect-cycle' ? [board, a, b] : [board, a];
+    const layoutPage = {
+      id: `page-${mode}`, root: rootShape,
+      findShapes(criteria) {
+        if (!criteria) return shapes;
+        if (criteria.type === 'text') return [];
+        if (criteria.type === 'board') return [board];
+        return [];
+      },
+      getShapeById(id) { return shapes.find(shape => shape.id === id) || null; }
+    };
+    const app = runtime([layoutPage]);
+    const result = app.switchDirection('rtl');
+    assert.equal(result.ok, true);
+    assert.equal(result.failedPages, 1, `${mode} should fail the page cleanly`);
+    assert.equal(result.mirrored, 0);
+    assert.equal(a.x, 10);
+    assert.equal(app.history.length, 0);
+  }
+
+  // 3. Deeply nested chain (> 128 levels) and ID-less self-cycle are stopped by depth cap with zero writes.
+  {
+    const rootShape = { id: 'root-deep' };
+    const nodes = [];
+    let parent = rootShape;
+    for (let depth = 0; depth <= 132; depth += 1) {
+      const node = withPluginData({
+        id: `deep-${depth}`, x: 10, width: 100, parent,
+        constraintsHorizontal: 'left', children: []
+      });
+      if (depth > 0) parent.children.push(node);
+      nodes.push(node);
+      parent = node;
+    }
+    const deepPage = {
+      id: 'deep-page', root: rootShape,
+      findShapes(criteria) {
+        if (!criteria) return nodes;
+        if (criteria.type === 'text') return [];
+        if (criteria.type === 'board') return [nodes[0]];
+        return [];
+      },
+      getShapeById(id) { return nodes.find(shape => shape.id === id) || null; }
+    };
+    const app = runtime([deepPage]);
+    const result = app.switchDirection('rtl');
+    assert.equal(result.ok, true);
+    assert.equal(result.failedPages, 1);
+    assert.equal(result.mirrored, 0);
+    assert.equal(app.history.length, 0);
+  }
+
+  {
+    const rootShape = { id: 'root-idless' };
+    const idless = withPluginData({ id: '', x: 10, width: 20, constraintsHorizontal: 'left', children: [] });
+    const board = withPluginData({ id: 'board-idless', x: 0, width: 100, parent: rootShape, children: [idless] });
+    idless.parent = board;
+    idless.children.push(idless);
+    const idlessPage = {
+      id: 'idless-page', root: rootShape,
+      findShapes(criteria) {
+        if (!criteria) return [board, idless];
+        if (criteria.type === 'text') return [];
+        if (criteria.type === 'board') return [board];
+        return [];
+      },
+      getShapeById(id) { return [board, idless].find(shape => shape.id === id) || null; }
+    };
+    const app = runtime([idlessPage]);
+    const result = app.switchDirection('rtl');
+    assert.equal(result.ok, true);
+    assert.equal(result.failedPages, 1);
+    assert.equal(result.mirrored, 0);
+    assert.equal(app.history.length, 0);
+  }
+});
+
+test('openMutationPage post-timeout rejection causes no unhandledRejection while early rejections still fail the page', async () => {
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const timers = createFakeTimers();
+    const first = rtlText(), second = rtlText();
+    const pages = [page(first), page(second)];
+    let rejectLateNavigation;
+    const app = runtime(pages, {
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+      openPage() {
+        return new Promise((resolve, reject) => { rejectLateNavigation = reject; });
+      }
+    });
+
+    const pending = app.switchDirection('rtl', { scope: 'file' });
+    assert.equal(typeof rejectLateNavigation, 'function');
+    // Trigger the 10-second openMutationPage timeout.
+    timers.advance(10000);
+    const result = await pending;
+    assert.equal(result.ok, true);
+    assert.equal(result.failedPages, 1);
+    assert.equal(result.styled, 1);
+    assert.equal(first.direction, 'rtl');
+    assert.equal(second.direction, 'ltr');
+
+    // Late rejection after the timeout settled must not trigger unhandledRejection.
+    rejectLateNavigation(new Error('late host navigation failure'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled.length, 0);
+
+    // Pre-timeout rejection must still be caught and recorded as a failed page.
+    const third = rtlText(), fourth = rtlText();
+    const pages2 = [page(third), page(fourth)];
+    const app2 = runtime(pages2, {
+      openPage() { return Promise.reject(new Error('immediate navigation failure')); }
+    });
+    const earlyResult = await app2.switchDirection('rtl', { scope: 'file' });
+    assert.equal(earlyResult.ok, true);
+    assert.equal(earlyResult.failedPages, 1);
+    assert.equal(earlyResult.styled, 1);
+    assert.equal(fourth.direction, 'ltr');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('emitContextChanged catches teardown penpot.ui.sendMessage failures across debounce, microtask, and cooldown timers', async () => {
+  const timers = createFakeTimers();
+  let throwOnSend = false;
+  const app = runtime([page(rtlText())], {
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    ui: {
+      open() {},
+      onMessage() {},
+      sendMessage(msg) {
+        if (throwOnSend) throw new Error('UI frame closed');
+        app.messages.push(JSON.parse(JSON.stringify(msg)));
+      }
+    }
+  });
+
+  // 1. Debounced contentsave timer firing after UI closes does not throw.
+  app.penpotEvents.contentsave();
+  throwOnSend = true;
+  assert.doesNotThrow(() => timers.advance(250));
+  assert.equal(timers.pendingCount, 0);
+
+  // 2. Navigation microtask firing after UI closes does not reject or leave a cooldown timer.
+  app.penpotEvents.pagechange();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(timers.pendingCount, 0);
+
+  // 3. Trailing navigation cooldown timer firing after UI closes does not throw.
+  throwOnSend = false;
+  app.penpotEvents.pagechange();
+  await Promise.resolve();
+  assert.equal(app.messages.filter(m => m.type === 'design-context-changed').length, 1);
+  app.penpotEvents.pagechange();
+  throwOnSend = true;
+  assert.doesNotThrow(() => timers.advance(100));
+  assert.equal(timers.pendingCount, 0);
+});
+
+test('recovery-status-request is rejected while a multi-page mutation is pending and succeeds once complete', async () => {
+  const first = rtlText(), second = rtlText();
+  const pages = [page(first), page(second)];
+  let page2FindCallsDuringPending = 0;
+  let scanningBlocked = false;
+  const origFind2 = pages[1].findShapes.bind(pages[1]);
+  pages[1].findShapes = criteria => {
+    if (scanningBlocked) page2FindCallsDuringPending += 1;
+    return origFind2(criteria);
+  };
+  let finishNavigation;
+  const app = runtime(pages, {
+    openPage(id) {
+      return new Promise(resolve => {
+        finishNavigation = () => {
+          app.penpot.currentPage = pages.find(candidate => candidate.id === id);
+          resolve();
+        };
+      });
+    }
+  });
+
+  const pending = app.switchDirection('rtl', { scope: 'file' });
+  scanningBlocked = true;
+  for (const [requestId, scope] of [[41, 'page'], [42, 'file']]) {
+    app.send({ type: 'recovery-status-request', requestId, fileId: 'file-a', scope });
+    const reply = app.messages.at(-1);
+    assert.deepEqual(reply, {
+      type: 'recovery-status-result',
+      requestId,
+      ok: false,
+      error: 'Another design update is in progress.'
+    });
+  }
+  assert.equal(page2FindCallsDuringPending, 0, 'rejected recovery scans must not inspect pages');
+
+  scanningBlocked = false;
+  finishNavigation();
+  // Wait for second openPage (return to original page) and complete it.
+  await new Promise(resolve => setImmediate(resolve));
+  finishNavigation();
+  await pending;
+  const switched = app.messages.find(message => message.type === 'direction-result');
+  assert.equal(switched.ok, true);
+  assert.equal(switched.styled, 2);
+
+  // After mutationPending clears, recovery-status-request succeeds normally.
+  app.send({ type: 'recovery-status-request', requestId: 43, fileId: 'file-a', scope: 'file' });
+  const afterReply = app.messages.at(-1);
+  assert.equal(afterReply.type, 'recovery-status-result');
+  assert.equal(afterReply.requestId, 43);
+  assert.equal(afterReply.ok, true);
+  assert.equal(afterReply.direction, 'rtl');
+  assert.equal(afterReply.layoutStateComplete, true);
+  assert.equal(afterReply.restoreAvailable, true);
+});

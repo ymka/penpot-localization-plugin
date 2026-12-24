@@ -11,6 +11,7 @@ function createLayoutMirror({
     "alignment", "constraints", "flexDirection", "margins",
     "metadata", "padding", "position", "target"
   ];
+  const MAX_LAYOUT_DEPTH = 128;
 
   function createLayoutFailureReasons() {
     return Object.fromEntries(LAYOUT_FAILURE_REASONS.map(reason => [reason, 0]));
@@ -76,13 +77,18 @@ function createLayoutMirror({
   function layoutDepth(shape) {
     const ancestors = new Set();
     for (let parent = shape.parent; parent; parent = parent.parent) {
-      if (ancestors.has(parent.id)) throw new Error("Invalid layout hierarchy.");
+      if (ancestors.has(parent.id) || ancestors.size >= MAX_LAYOUT_DEPTH) {
+        throw new Error("Invalid layout hierarchy.");
+      }
       ancestors.add(parent.id);
     }
     return ancestors.size;
   }
 
-  function collectMirroredLayout(shape, candidates, result) {
+  function collectMirroredLayout(shape, candidates, result, visited = new Set(), depth = 0) {
+    if (depth > MAX_LAYOUT_DEPTH) {
+      throw new Error("Invalid layout hierarchy.");
+    }
     if (!shape || isComponentManaged(shape)) {
       recordLayoutSkip(result, "subtree");
       return;
@@ -90,6 +96,12 @@ function createLayoutMirror({
     if (shape.grid) {
       recordLayoutSkip(result, "subtree");
       return;
+    }
+    if (isValidId(shape.id)) {
+      if (visited.has(shape.id)) {
+        throw new Error("Invalid layout hierarchy.");
+      }
+      visited.add(shape.id);
     }
     addLayoutCandidate(candidates, shape, {}, {});
     const flex = shape.flex;
@@ -125,6 +137,9 @@ function createLayoutMirror({
       if (!child || isComponentMainInstance(child)) {
         recordLayoutSkip(result, "subtree");
         continue;
+      }
+      if (isValidId(child.id) && visited.has(child.id)) {
+        throw new Error("Invalid layout hierarchy.");
       }
       const current = {};
       const rtlTarget = {};
@@ -163,7 +178,7 @@ function createLayoutMirror({
       if (Object.keys(current).length) {
         addLayoutCandidate(candidates, child, current, rtlTarget);
       }
-      collectMirroredLayout(child, candidates, result);
+      collectMirroredLayout(child, candidates, result, visited, depth + 1);
     }
   }
 
@@ -203,13 +218,14 @@ function createLayoutMirror({
 
   function planLayout(page, targetDirection, sourceDirection, result, rememberedPageDirection = false) {
     const candidates = new Map();
+    const visited = new Set();
     try {
       const boards = page.proxy.findShapes({ type: "board" });
       if (!Array.isArray(boards)) throw new Error("Invalid shape result.");
       for (const board of boards) {
         if (board && board.parent && page.proxy.root
             && board.parent.id === page.proxy.root.id) {
-          collectMirroredLayout(board, candidates, result);
+          collectMirroredLayout(board, candidates, result, visited, 0);
         }
       }
     } catch (error) {
