@@ -7,7 +7,7 @@ from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parent / "plugin"
-ASSETS = {"manifest.json", "plugin.js", "index.html", "ui.css", "ui.js"}
+ASSETS = {"manifest.json", "plugin.js", "index.html", "ui.css", "ui.js", "icon.png"}
 
 
 class PluginHTTPServer(ThreadingHTTPServer):
@@ -24,6 +24,7 @@ class PluginHandler(SimpleHTTPRequestHandler):
         ".html": "text/html; charset=utf-8",
         ".js": "text/javascript; charset=utf-8",
         ".json": "application/json; charset=utf-8",
+        ".png": "image/png",
     }
 
     # Never expose .git, local translation files, or directory listings.

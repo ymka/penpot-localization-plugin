@@ -11,7 +11,8 @@
 
 | File | Responsibility |
 | --- | --- |
-| `plugin/manifest.json` | Manifest schema version 2, relative runtime entry, content permissions, and `allow:localstorage`. |
+| `plugin/manifest.json` | Manifest schema version 2, relative runtime entry and icon (`plugin.js`, `icon.png`), content permissions, and `allow:localstorage`. |
+| `plugin/icon.png` | 400×400 square PNG icon for Penpot Plugin Manager and the Plugin Hub listing. |
 | `src/plugin.js` | Sole global Penpot host API entry point: handles UI messages, Penpot theme sync (`penpot.theme` / `themechange`), storage, context capture, multi-page mutation/undo execution, and apply orchestration. |
 | `src/translation-validation.js` | Pure validation, shared input-limit constants (`TRANSLATION_LIMITS`, aligned with `plugin/ui.js`), pure-JS UTF-8 byte-length fallback when `TextEncoder` is unavailable, storage budget limits (`STORAGE_LIMITS`), compact `v2` / legacy `v1` saved-import codecs, and cross-file LRU eviction planning. |
 | `src/rtl-metadata.js` | Pure validation and transition planning for shape/page RTL recovery metadata. |

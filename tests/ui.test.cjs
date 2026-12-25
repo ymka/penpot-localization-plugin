@@ -12,12 +12,21 @@ const scopeHtml = html.match(/<select id="scope">([\s\S]*?)<\/select>/)[1];
 const defaultScope = scopeHtml.match(/<option value="([^"]+)" selected>/)[1];
 let nextFixtureId = 0;
 
-test('HTML loads its UI stylesheet and script from the same directory at the root and under a static subpath', () => {
+test('HTML and manifest resolve shipped UI and icon assets at the root and under a static subpath', () => {
   assert.ok(stylesheetHref, 'Expected an external stylesheet link in the document head');
   assert.ok(scriptSource, 'Expected a classic external script at the end of the body');
   const css = readFileSync(path.join(pluginDirectory, stylesheetHref), 'utf8');
   assert.ok(css.trim().length > 0, 'Expected non-empty UI stylesheet');
+  const manifest = JSON.parse(readFileSync(path.join(pluginDirectory, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.code, 'plugin.js');
+  assert.equal(manifest.icon, 'icon.png');
+  assert.ok(readFileSync(path.join(pluginDirectory, manifest.icon)).length > 0);
   for (const directory of ['/', '/penpot-localization-plugin/plugin/']) {
+    const manifestUrl = new URL(`${directory}manifest.json`, 'https://example.test');
+    assert.equal(new URL(manifest.code, manifestUrl).href,
+      `https://example.test${directory}plugin.js`);
+    assert.equal(new URL(manifest.icon, manifestUrl).href,
+      `https://example.test${directory}icon.png`);
     const htmlUrl = new URL(`${directory}index.html`, 'https://example.test');
     assert.equal(new URL(stylesheetHref, htmlUrl).href,
       `https://example.test${directory}ui.css`);

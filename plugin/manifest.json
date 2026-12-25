@@ -3,5 +3,6 @@
   "name": "Penpot Localization",
   "description": "Switch tagged design text using local JSON translation files and toggle reversible LTR/RTL text and layout direction.",
   "code": "plugin.js",
+  "icon": "icon.png",
   "permissions": ["content:read", "content:write", "allow:localstorage"]
 }

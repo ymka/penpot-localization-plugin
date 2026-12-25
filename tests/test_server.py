@@ -19,6 +19,7 @@ EXPECTED_MIME_TYPES = {
     "index.html": b"text/html; charset=utf-8",
     "ui.css": b"text/css; charset=utf-8",
     "ui.js": b"text/javascript; charset=utf-8",
+    "icon.png": b"image/png",
 }
 
 
@@ -99,7 +100,12 @@ class ServerTests(unittest.TestCase):
             "/.git/config",
             "/.agents/hooks.json",
             "/.env",
+            "/LICENSE",
+            "/PRIVACY.md",
             "/README.md",
+            "/docs/hub/SUBMISSION.md",
+            "/docs/hub/cover.png",
+            "/docs/hub/sample-translations.json",
             "/server.py",
             "/translations.local.json",
             "/translations.json",
