@@ -48,6 +48,8 @@ const NAVIGATION_COALESCE_MS = 100;
 // Keep aligned with MAX_DISPLAYED_MISSING_KEYS and MAX_ERROR_TOKEN_LENGTH in plugin/ui.js.
 const MAX_MISSING_KEYS_PAYLOAD = 20;
 const MAX_MISSING_KEY_LENGTH = 40;
+// Penpot rejects assigning "" to Text.characters (Code: :characters), so empty translations write a single space.
+const EMPTY_TEXT_FALLBACK = " ";
 
 class PluginError extends Error {
   constructor(message) {
@@ -56,7 +58,7 @@ class PluginError extends Error {
   }
 }
 
-function truncateMissingKey(key) {
+function truncateDiagnosticKey(key) {
   if (key.length <= MAX_MISSING_KEY_LENGTH) return key;
   const chars = Array.from(key.slice(0, (MAX_MISSING_KEY_LENGTH + 1) * 2));
   return chars.length > MAX_MISSING_KEY_LENGTH
@@ -418,6 +420,7 @@ function planApply(context, strings, language, targetDirection = null) {
     layoutFailed: 0,
     layoutFailureReasons: layoutMirror.createLayoutFailureReasons(),
     missing: new Set(),
+    emptyValues: new Set(),
     operations: [],
     styleOperations: [],
     layoutOperations: [],
@@ -485,7 +488,9 @@ function planApply(context, strings, language, targetDirection = null) {
       }
       try {
         const before = layer.characters;
-        const after = strings[key];
+        const rawAfter = strings[key];
+        const isEmptyTranslation = rawAfter === "";
+        const after = isEmptyTranslation ? EMPTY_TEXT_FALLBACK : rawAfter;
         const inspected = direction.inspectRtlMetadata(layer);
         const metadata = inspected.metadata;
         const managesStyle = !keepPageDirection && (rtl || Boolean(metadata && metadata.textStyle
@@ -495,6 +500,7 @@ function planApply(context, strings, language, targetDirection = null) {
         } else if ((before !== after || managesStyle) && hasMixedTextStyle(layer)) {
           result.skipped += 1;
         } else {
+          if (isEmptyTranslation) result.emptyValues.add(key);
           if (before === after) result.alreadyCorrect += 1;
           else result.operations.push({
             fileId: context.fileId, pageId: page.id, shapeId: layer.id, before, after
@@ -721,7 +727,9 @@ async function handleApply(message) {
     const contextMatches = activeContextStillMatches(context);
     const state = direction.inspectActiveRtlMetadata(context, contextMatches);
     const missingKeys = [...plan.missing].sort();
-    const missing = missingKeys.slice(0, MAX_MISSING_KEYS_PAYLOAD).map(truncateMissingKey);
+    const missing = missingKeys.slice(0, MAX_MISSING_KEYS_PAYLOAD).map(truncateDiagnosticKey);
+    const emptyKeys = [...plan.emptyValues].sort();
+    const emptyValues = emptyKeys.slice(0, MAX_MISSING_KEYS_PAYLOAD).map(truncateDiagnosticKey);
     penpot.ui.sendMessage({
       type: replyType,
       requestId: message.requestId,
@@ -757,7 +765,9 @@ async function handleApply(message) {
       historyFailed: execution.historyFailed,
       restoreAvailable: recovery.hasRecovery(context) || state.restoreAvailable,
       missing,
-      missingTotal: missingKeys.length
+      missingTotal: missingKeys.length,
+      emptyValues,
+      emptyValuesTotal: emptyKeys.length
     });
   } catch (error) {
     console.error("Localization failed.");

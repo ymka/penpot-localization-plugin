@@ -148,11 +148,81 @@ test('missing and invalid values remain unchanged with sorted unique warnings', 
   assert.ok(layers.every(layer => layer.characters === 'Original'));
 });
 
-test('empty translations and Unicode are literal string replacements', () => {
-  const a = text('i18n.a'), b = text('i18n.b');
-  runtime([page(a, b)]).apply({ language: 'ZH', translations: { ZH: { a: '', b: '你好\n世界 <b>' } } });
-  assert.equal(a.characters, '');
+test('empty translations write a single space with a warning while Unicode updates literally', () => {
+  const makePenpotText = (name, initial = 'Original') => {
+    let value = initial;
+    return {
+      id: fixtureId('shape'),
+      name,
+      get characters() { return value; },
+      set characters(next) {
+        if (next === '') throw new Error('[PENPOT PLUGIN] Value not valid: . Code: :characters');
+        value = next;
+      }
+    };
+  };
+  const a = makePenpotText('i18n.a'), b = makePenpotText('i18n.b');
+  const mixed = {
+    id: fixtureId('shape'),
+    name: 'i18n.mixed_empty',
+    characters: 'Styled',
+    fontWeight: 'mixed'
+  };
+  const app = runtime([page(a, b, mixed)]);
+  const first = app.apply({
+    language: 'ZH',
+    translations: { ZH: { a: '', b: '你好\n世界 <b>', mixed_empty: '' } }
+  });
+  assert.equal(a.characters, ' ');
   assert.equal(b.characters, '你好\n世界 <b>');
+  assert.equal(mixed.characters, 'Styled');
+  assert.equal(first.changed, 2);
+  assert.equal(first.skipped, 1);
+  assert.equal(first.failed, 0);
+  assert.deepEqual(first.emptyValues, ['a']);
+  assert.equal(first.emptyValuesTotal, 1);
+  assert.equal(first.restoreAvailable, true);
+
+  // Reapplying the same language is idempotent and still warns about the empty key.
+  const second = app.apply({
+    language: 'ZH',
+    translations: { ZH: { a: '', b: '你好\n世界 <b>', mixed_empty: '' } }
+  });
+  assert.equal(second.changed, 0);
+  assert.equal(second.alreadyCorrect, 2);
+  assert.equal(second.failed, 0);
+  assert.deepEqual(second.emptyValues, ['a']);
+  assert.equal(second.emptyValuesTotal, 1);
+
+  // Restore cleanly reverts the single-space fallback back to the original baseline.
+  const restored = app.restore();
+  assert.equal(restored.ok, true);
+  assert.equal(restored.restored, 2);
+  assert.equal(a.characters, 'Original');
+  assert.equal(b.characters, 'Original');
+});
+
+test('empty translation key payload is capped to 20 sorted entries with 40-codepoint truncation and accurate emptyValuesTotal', () => {
+  const longAscii = `a_${'x'.repeat(80)}`;
+  const longEmoji = `b_${'😀'.repeat(45)}`;
+  const exact40 = `c_${'y'.repeat(38)}`;
+  const shortKeys = Array.from({ length: 22 }, (_, index) => `k${String(index + 1).padStart(2, '0')}`);
+  const allKeys = [longAscii, longAscii, longEmoji, exact40, ...shortKeys];
+  const layers = allKeys.map(key => text(`i18n.${key}`, 'Original'));
+  const strings = Object.fromEntries(allKeys.map(key => [key, '']));
+  const app = runtime([page(...layers)]);
+  const result = app.apply({ language: 'FR', translations: { FR: strings } });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.changed, allKeys.length);
+  assert.equal(result.failed, 0);
+  assert.equal(result.emptyValuesTotal, 25);
+  assert.equal(result.emptyValues.length, 20);
+  assert.equal(result.emptyValues[0], `${longAscii.slice(0, 40)}…`);
+  assert.equal(result.emptyValues[1], `b_${'😀'.repeat(38)}…`);
+  assert.equal(result.emptyValues[2], exact40);
+  assert.deepEqual(result.emptyValues.slice(3), shortKeys.slice(0, 17));
+  assert.ok(layers.every(layer => layer.characters === ' '));
 });
 
 test('mixed-style layers are skipped without writes while uniform layers update', () => {
@@ -1062,6 +1132,84 @@ test('unsupported flex fields are reported alongside supported updates', () => {
   assert.equal(flex.dir, 'row-reverse');
   assert.equal(result.layoutSkipped, 1);
   assert.equal(result.layoutUnsupported, 1);
+});
+
+test('row flex mirroring swaps start/end justifyContent, preserves non-directional values, and reverses cleanly', () => {
+  const rootShape = { id: 'root-row-justify' };
+  const startFlex = { dir: 'row', justifyContent: 'start', leftPadding: 32, rightPadding: 8 };
+  const endFlex = { dir: 'row', justifyContent: 'end', leftPadding: 10, rightPadding: 10 };
+  let centerWrites = 0;
+  const centerFlex = {
+    dir: 'row',
+    get justifyContent() { return 'space-between'; },
+    set justifyContent(_value) { centerWrites++; },
+    leftPadding: 0,
+    rightPadding: 0
+  };
+  let invalidWrites = 0;
+  const invalidFlex = {
+    dir: 'row',
+    get justifyContent() { return 'unsupported-value'; },
+    set justifyContent(_value) { invalidWrites++; },
+    leftPadding: 4,
+    rightPadding: 12
+  };
+  const boards = [
+    withPluginData({ id: 'row-start', x: 0, width: 400, parent: rootShape, children: [], flex: startFlex, isComponentInstance: () => false }),
+    withPluginData({ id: 'row-end', x: 0, width: 400, parent: rootShape, children: [], flex: endFlex, isComponentInstance: () => false }),
+    withPluginData({ id: 'row-center', x: 0, width: 400, parent: rootShape, children: [], flex: centerFlex, isComponentInstance: () => false }),
+    withPluginData({ id: 'row-invalid', x: 0, width: 400, parent: rootShape, children: [], flex: invalidFlex, isComponentInstance: () => false })
+  ];
+  const layoutPage = {
+    id: 'row-justify-page',
+    root: rootShape,
+    findShapes(criteria) {
+      if (!criteria) return boards;
+      if (criteria.type === 'text') return [];
+      if (criteria.type === 'board') return boards;
+      return [];
+    },
+    getShapeById(id) { return boards.find(board => board.id === id) || null; }
+  };
+
+  const app = runtime([layoutPage]);
+  const rtlResult = app.switchDirection('rtl');
+  assert.equal(rtlResult.ok, true);
+  assert.equal(rtlResult.failed, 0);
+  assert.equal(rtlResult.mirrored, 4);
+  assert.equal(rtlResult.layoutUnsupported, 1);
+  assert.equal(startFlex.dir, 'row-reverse');
+  assert.equal(startFlex.justifyContent, 'end');
+  assert.equal(startFlex.leftPadding, 8);
+  assert.equal(startFlex.rightPadding, 32);
+  assert.equal(endFlex.dir, 'row-reverse');
+  assert.equal(endFlex.justifyContent, 'start');
+  assert.equal(centerFlex.dir, 'row-reverse');
+  assert.equal(centerWrites, 0);
+  assert.equal(invalidFlex.dir, 'row-reverse');
+  assert.equal(invalidFlex.leftPadding, 12);
+  assert.equal(invalidFlex.rightPadding, 4);
+  assert.equal(invalidWrites, 0);
+
+  // Switch back to LTR restores start/end justifyContent cleanly.
+  const ltrResult = app.switchDirection('ltr');
+  assert.equal(ltrResult.ok, true);
+  assert.equal(startFlex.dir, 'row');
+  assert.equal(startFlex.justifyContent, 'start');
+  assert.equal(startFlex.leftPadding, 32);
+  assert.equal(startFlex.rightPadding, 8);
+  assert.equal(endFlex.dir, 'row');
+  assert.equal(endFlex.justifyContent, 'end');
+
+  // Switch to RTL again and verify durable Restore reverts justifyContent to baseline.
+  app.switchDirection('rtl');
+  assert.equal(startFlex.justifyContent, 'end');
+  const restored = app.restore();
+  assert.equal(restored.ok, true);
+  assert.equal(startFlex.dir, 'row');
+  assert.equal(startFlex.justifyContent, 'start');
+  assert.equal(endFlex.dir, 'row');
+  assert.equal(endFlex.justifyContent, 'end');
 });
 
 test('one rejected layout property does not block supported properties on the same shape', () => {

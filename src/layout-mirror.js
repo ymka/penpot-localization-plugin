@@ -44,7 +44,7 @@ function createLayoutMirror({
   }
 
   function layoutFailureReason(field) {
-    if (["flexAlignItems", "alignSelf"].includes(field)) return "alignment";
+    if (["flexAlignItems", "flexJustifyContent", "alignSelf"].includes(field)) return "alignment";
     if (field === "constraintsHorizontal") return "constraints";
     if (field === "flexDir") return "flexDirection";
     if (["leftMargin", "rightMargin"].includes(field)) return "margins";
@@ -121,6 +121,12 @@ function createLayoutMirror({
       } else {
         unsupported = true;
       }
+      if (flex.dir === "row" || flex.dir === "row-reverse") {
+        if (flex.justifyContent !== undefined && flex.justifyContent !== null) {
+          unsupported = !addManagedLayoutValue(current, rtlTarget, "flexJustifyContent",
+            flex.justifyContent, swapHorizontal(flex.justifyContent)) || unsupported;
+        }
+      }
       if (flex.dir === "column" || flex.dir === "column-reverse") {
         unsupported = !addManagedLayoutValue(current, rtlTarget, "flexAlignItems",
           flex.alignItems, swapHorizontal(flex.alignItems)) || unsupported;
@@ -188,6 +194,7 @@ function createLayoutMirror({
       if (kind === "style") result[field] = shape[field];
       else if (field === "flexDir") result[field] = shape.flex && shape.flex.dir;
       else if (field === "flexAlignItems") result[field] = shape.flex && shape.flex.alignItems;
+      else if (field === "flexJustifyContent") result[field] = shape.flex && shape.flex.justifyContent;
       else if (field === "flexLeftPadding") result[field] = shape.flex && shape.flex.leftPadding;
       else if (field === "flexRightPadding") result[field] = shape.flex && shape.flex.rightPadding;
       else if (field === "parentOffsetX") {
@@ -207,6 +214,7 @@ function createLayoutMirror({
       if (kind === "style") shape[field] = value;
       else if (field === "flexDir") shape.flex.dir = value;
       else if (field === "flexAlignItems") shape.flex.alignItems = value;
+      else if (field === "flexJustifyContent") shape.flex.justifyContent = value;
       else if (field === "flexLeftPadding") shape.flex.leftPadding = value;
       else if (field === "flexRightPadding") shape.flex.rightPadding = value;
       else if (field === "parentOffsetX") shape.x = parentOrigin + value;

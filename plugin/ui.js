@@ -817,6 +817,12 @@
       const missingTotal = result.missingTotal === undefined
         ? (validMissing ? result.missing.length : -1)
         : result.missingTotal;
+      const validEmptyValues = result.emptyValues === undefined
+        || (Array.isArray(result.emptyValues) && result.emptyValues.every(key => typeof key === "string"));
+      const emptyValues = Array.isArray(result.emptyValues) ? result.emptyValues : [];
+      const emptyValuesTotal = result.emptyValuesTotal === undefined
+        ? (validEmptyValues ? emptyValues.length : -1)
+        : result.emptyValuesTotal;
       if ((direction ? result.direction !== direction : result.language !== request.language)
           || (!hasDirectionSnapshot && !hasNullSnapshot)
           || counts.some(count => !Number.isSafeInteger(count) || count < 0)
@@ -828,6 +834,9 @@
           || !validMissing
           || !Number.isSafeInteger(missingTotal) || missingTotal < result.missing.length
           || (missingTotal > 0 && result.missing.length === 0)
+          || !validEmptyValues
+          || !Number.isSafeInteger(emptyValuesTotal) || emptyValuesTotal < emptyValues.length
+          || (emptyValuesTotal > 0 && emptyValues.length === 0)
           || typeof result.rtl !== "boolean"
           || typeof result.layoutMirrored !== "boolean"
           || typeof result.layoutStateComplete !== "boolean"
@@ -852,6 +861,12 @@
         const remaining = missingTotal - displayed.length;
         const suffix = remaining > 0 ? `, and ${remaining} more` : "";
         parts.push(`Missing translation keys: ${displayed.join(", ")}${suffix}`);
+      }
+      if (!direction && emptyValuesTotal > 0) {
+        const displayed = emptyValues.slice(0, MAX_DISPLAYED_MISSING_KEYS).map(formatErrorToken);
+        const remaining = emptyValuesTotal - displayed.length;
+        const suffix = remaining > 0 ? `, and ${remaining} more` : "";
+        parts.push(`Empty translation value(s) for ${result.language} were set to a single space (Penpot does not allow empty text layers): ${displayed.join(", ")}${suffix}`);
       }
       if (result.skipped) parts.push(direction
         ? `${result.skipped} layer(s) with mixed direction or alignment were skipped.`
@@ -880,7 +895,7 @@
         || result.conflicts > 0 || result.historyFailed;
       const warning = result.skipped > 0 || result.mainComponentSkipped > 0
         || result.layoutSkipped > 0
-        || missingTotal > 0 || result.styleConflicts > 0
+        || missingTotal > 0 || emptyValuesTotal > 0 || result.styleConflicts > 0
         || result.layoutConflicts > 0 || result.styleFailed > 0 || result.styleUnsupported > 0
         || result.layoutFailed > 0;
       if (!direction) failedApply = blockingFailure ? request.payload : null;
