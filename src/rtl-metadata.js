@@ -59,6 +59,10 @@ function createRtlMetadata(isValidId) {
     if (field === "flexAlignItems") {
       return ["start", "end", "center", "stretch"].includes(value);
     }
+    if (field === "flexJustifyContent") {
+      return ["start", "end", "center", "stretch", "space-between", "space-around", "space-evenly"]
+        .includes(value);
+    }
     if (field === "alignSelf") {
       return ["start", "end", "center", "auto", "stretch"].includes(value);
     }
@@ -81,7 +85,7 @@ function createRtlMetadata(isValidId) {
       throw new Error("Invalid RTL metadata.");
     }
     const allowed = name === "textStyle" ? ["align", "direction"] : [
-      "alignSelf", "constraintsHorizontal", "flexAlignItems", "flexDir",
+      "alignSelf", "constraintsHorizontal", "flexAlignItems", "flexDir", "flexJustifyContent",
       "flexLeftPadding", "flexRightPadding", "leftMargin", "rightMargin", "x", "parentOffsetX"
     ];
     const baselineKeys = Object.keys(section.baseline).sort();

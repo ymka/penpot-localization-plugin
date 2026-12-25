@@ -352,6 +352,10 @@ function createRtlMetadata(isValidId) {
     if (field === "flexAlignItems") {
       return ["start", "end", "center", "stretch"].includes(value);
     }
+    if (field === "flexJustifyContent") {
+      return ["start", "end", "center", "stretch", "space-between", "space-around", "space-evenly"]
+        .includes(value);
+    }
     if (field === "alignSelf") {
       return ["start", "end", "center", "auto", "stretch"].includes(value);
     }
@@ -374,7 +378,7 @@ function createRtlMetadata(isValidId) {
       throw new Error("Invalid RTL metadata.");
     }
     const allowed = name === "textStyle" ? ["align", "direction"] : [
-      "alignSelf", "constraintsHorizontal", "flexAlignItems", "flexDir",
+      "alignSelf", "constraintsHorizontal", "flexAlignItems", "flexDir", "flexJustifyContent",
       "flexLeftPadding", "flexRightPadding", "leftMargin", "rightMargin", "x", "parentOffsetX"
     ];
     const baselineKeys = Object.keys(section.baseline).sort();
@@ -754,7 +758,7 @@ function createLayoutMirror({
   }
 
   function layoutFailureReason(field) {
-    if (["flexAlignItems", "alignSelf"].includes(field)) return "alignment";
+    if (["flexAlignItems", "flexJustifyContent", "alignSelf"].includes(field)) return "alignment";
     if (field === "constraintsHorizontal") return "constraints";
     if (field === "flexDir") return "flexDirection";
     if (["leftMargin", "rightMargin"].includes(field)) return "margins";
@@ -831,6 +835,12 @@ function createLayoutMirror({
       } else {
         unsupported = true;
       }
+      if (flex.dir === "row" || flex.dir === "row-reverse") {
+        if (flex.justifyContent !== undefined && flex.justifyContent !== null) {
+          unsupported = !addManagedLayoutValue(current, rtlTarget, "flexJustifyContent",
+            flex.justifyContent, swapHorizontal(flex.justifyContent)) || unsupported;
+        }
+      }
       if (flex.dir === "column" || flex.dir === "column-reverse") {
         unsupported = !addManagedLayoutValue(current, rtlTarget, "flexAlignItems",
           flex.alignItems, swapHorizontal(flex.alignItems)) || unsupported;
@@ -898,6 +908,7 @@ function createLayoutMirror({
       if (kind === "style") result[field] = shape[field];
       else if (field === "flexDir") result[field] = shape.flex && shape.flex.dir;
       else if (field === "flexAlignItems") result[field] = shape.flex && shape.flex.alignItems;
+      else if (field === "flexJustifyContent") result[field] = shape.flex && shape.flex.justifyContent;
       else if (field === "flexLeftPadding") result[field] = shape.flex && shape.flex.leftPadding;
       else if (field === "flexRightPadding") result[field] = shape.flex && shape.flex.rightPadding;
       else if (field === "parentOffsetX") {
@@ -917,6 +928,7 @@ function createLayoutMirror({
       if (kind === "style") shape[field] = value;
       else if (field === "flexDir") shape.flex.dir = value;
       else if (field === "flexAlignItems") shape.flex.alignItems = value;
+      else if (field === "flexJustifyContent") shape.flex.justifyContent = value;
       else if (field === "flexLeftPadding") shape.flex.leftPadding = value;
       else if (field === "flexRightPadding") shape.flex.rightPadding = value;
       else if (field === "parentOffsetX") shape.x = parentOrigin + value;
@@ -1412,6 +1424,8 @@ const NAVIGATION_COALESCE_MS = 100;
 // Keep aligned with MAX_DISPLAYED_MISSING_KEYS and MAX_ERROR_TOKEN_LENGTH in plugin/ui.js.
 const MAX_MISSING_KEYS_PAYLOAD = 20;
 const MAX_MISSING_KEY_LENGTH = 40;
+// Penpot rejects assigning "" to Text.characters (Code: :characters), so empty translations write a single space.
+const EMPTY_TEXT_FALLBACK = " ";
 
 class PluginError extends Error {
   constructor(message) {
@@ -1420,7 +1434,7 @@ class PluginError extends Error {
   }
 }
 
-function truncateMissingKey(key) {
+function truncateDiagnosticKey(key) {
   if (key.length <= MAX_MISSING_KEY_LENGTH) return key;
   const chars = Array.from(key.slice(0, (MAX_MISSING_KEY_LENGTH + 1) * 2));
   return chars.length > MAX_MISSING_KEY_LENGTH
@@ -1782,6 +1796,7 @@ function planApply(context, strings, language, targetDirection = null) {
     layoutFailed: 0,
     layoutFailureReasons: layoutMirror.createLayoutFailureReasons(),
     missing: new Set(),
+    emptyValues: new Set(),
     operations: [],
     styleOperations: [],
     layoutOperations: [],
@@ -1849,7 +1864,9 @@ function planApply(context, strings, language, targetDirection = null) {
       }
       try {
         const before = layer.characters;
-        const after = strings[key];
+        const rawAfter = strings[key];
+        const isEmptyTranslation = rawAfter === "";
+        const after = isEmptyTranslation ? EMPTY_TEXT_FALLBACK : rawAfter;
         const inspected = direction.inspectRtlMetadata(layer);
         const metadata = inspected.metadata;
         const managesStyle = !keepPageDirection && (rtl || Boolean(metadata && metadata.textStyle
@@ -1859,6 +1876,7 @@ function planApply(context, strings, language, targetDirection = null) {
         } else if ((before !== after || managesStyle) && hasMixedTextStyle(layer)) {
           result.skipped += 1;
         } else {
+          if (isEmptyTranslation) result.emptyValues.add(key);
           if (before === after) result.alreadyCorrect += 1;
           else result.operations.push({
             fileId: context.fileId, pageId: page.id, shapeId: layer.id, before, after
@@ -2085,7 +2103,9 @@ async function handleApply(message) {
     const contextMatches = activeContextStillMatches(context);
     const state = direction.inspectActiveRtlMetadata(context, contextMatches);
     const missingKeys = [...plan.missing].sort();
-    const missing = missingKeys.slice(0, MAX_MISSING_KEYS_PAYLOAD).map(truncateMissingKey);
+    const missing = missingKeys.slice(0, MAX_MISSING_KEYS_PAYLOAD).map(truncateDiagnosticKey);
+    const emptyKeys = [...plan.emptyValues].sort();
+    const emptyValues = emptyKeys.slice(0, MAX_MISSING_KEYS_PAYLOAD).map(truncateDiagnosticKey);
     penpot.ui.sendMessage({
       type: replyType,
       requestId: message.requestId,
@@ -2121,7 +2141,9 @@ async function handleApply(message) {
       historyFailed: execution.historyFailed,
       restoreAvailable: recovery.hasRecovery(context) || state.restoreAvailable,
       missing,
-      missingTotal: missingKeys.length
+      missingTotal: missingKeys.length,
+      emptyValues,
+      emptyValuesTotal: emptyKeys.length
     });
   } catch (error) {
     console.error("Localization failed.");

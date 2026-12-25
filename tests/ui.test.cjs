@@ -3260,6 +3260,66 @@ test('UI caps and truncates missing translation keys in #status and validates mi
   }
 });
 
+test('UI warns on empty translation values set to a single space, caps keys, and rejects malformed emptyValues payloads', async () => {
+  // 1. End-to-end UI + adapter with 25 empty keys including oversized ASCII, emoji, and HTML-like token.
+  const longAscii = `a_${'x'.repeat(80)}`;
+  const longEmoji = `b_${'😀'.repeat(45)}`;
+  const htmlKey = 'c_<img src=x onerror=alert(1)>';
+  const shortKeys = Array.from({ length: 22 }, (_, index) => `k${String(index + 1).padStart(2, '0')}`);
+  const allKeys = [longAscii, longEmoji, htmlKey, ...shortKeys];
+  const layers = allKeys.map((key, index) => ({
+    id: `empty-${index}`, name: `i18n.${key}`, characters: 'Original', direction: 'ltr', align: 'left'
+  }));
+  const currentPage = { id: 'page-empty', findShapes: criteria => (criteria?.type === 'board' ? [] : layers) };
+  const strings = Object.fromEntries(allKeys.map(key => [key, '']));
+  const app = await ui({ FR: strings }, { currentPage });
+
+  app.elements.get('language').value = 'FR';
+  app.elements.get('language').listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.ok(layers.every(layer => layer.characters === ' '));
+  const status = app.elements.get('status');
+  assert.equal(status.classList.contains('warning'), true);
+  assert.equal(status.classList.contains('error'), false);
+  assert.equal(app.elements.get('apply').textContent, 'Apply to current page');
+  const emptyLine = status.textContent
+    .split('\n')
+    .find(line => line.startsWith('Empty translation value(s) for FR were set to a single space'));
+  assert.ok(emptyLine, `expected empty translation warning line, got: ${status.textContent}`);
+  assert.ok(emptyLine.includes(`${longAscii.slice(0, 40)}…`));
+  assert.ok(emptyLine.includes(`b_${'😀'.repeat(38)}…`));
+  assert.ok(emptyLine.includes(htmlKey));
+  assert.ok(!emptyLine.includes('x'.repeat(45)), 'oversized ASCII tail must be truncated');
+  assert.ok(emptyLine.endsWith(', and 5 more'), `expected ", and 5 more" suffix, got: ${emptyLine}`);
+  assert.ok(!emptyLine.includes('k18'), 'keys beyond the 20-key cap must be omitted');
+
+  // 2. Malformed emptyValues / emptyValuesTotal values are rejected and release busy controls.
+  for (const malformed of [
+    { emptyValues: ['a'], emptyValuesTotal: 0 },
+    { emptyValues: [], emptyValuesTotal: 2 },
+    { emptyValues: ['a'], emptyValuesTotal: -1 },
+    { emptyValues: ['a'], emptyValuesTotal: '1' },
+    { emptyValues: ['a'], emptyValuesTotal: null },
+    { emptyValues: 'a', emptyValuesTotal: 1 },
+    { emptyValues: [123], emptyValuesTotal: 1 }
+  ]) {
+    const held = [];
+    const checkApp = await ui({ FR: { a: 'Bonjour' } }, { holdApplyReplies: held });
+    checkApp.elements.get('language').value = 'FR';
+    checkApp.elements.get('language').listeners.change();
+    checkApp.events.message({
+      source: checkApp.parent,
+      origin: checkApp.parentOrigin,
+      data: { ...held[0], ...malformed }
+    });
+    assert.match(checkApp.elements.get('status').textContent, /Invalid localization result/);
+    assert.equal(checkApp.elements.get('status').classList.contains('error'), true);
+    assert.equal(checkApp.elements.get('language').disabled, false);
+    assert.equal(checkApp.elements.get('apply').disabled, false);
+  }
+});
+
 test('UI handles recovery-status-request rejection during an in-flight adapter mutation cleanly', async () => {
   const clock = createFakeClock();
   let finishNavigation;
