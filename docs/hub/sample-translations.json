@@ -1,0 +1,17 @@
+{
+  "en": {
+    "login.title": "Welcome back",
+    "login.subtitle": "Sign in to your workspace.",
+    "login.action": "Continue"
+  },
+  "fr": {
+    "login.title": "Bon retour",
+    "login.subtitle": "Connectez-vous à votre espace.",
+    "login.action": "Continuer"
+  },
+  "ar": {
+    "login.title": "مرحبًا بعودتك",
+    "login.subtitle": "سجّل الدخول إلى مساحة عملك.",
+    "login.action": "متابعة"
+  }
+}

@@ -97,14 +97,22 @@ function runtime(pages = [page()], overrides = {}) {
   } };
 }
 
-test('manifest uses v2 and existing runtime entry; UI targets the shipped HTML', () => {
+test('manifest uses v2 and resolves shipped code and icon under a static subpath', () => {
   const manifest = JSON.parse(readFileSync(path.join(root, 'manifest.json')));
   assert.equal(manifest.version, 2);
   assert.equal(manifest.code, 'plugin.js');
+  assert.equal(manifest.icon, 'icon.png');
   assert.match(manifest.description, /local JSON/i);
   assert.match(manifest.description, /LTR\/RTL/);
   assert.doesNotMatch(manifest.description, /Spanish|French|Chinese/);
   assert.deepEqual(manifest.permissions, ['content:read', 'content:write', 'allow:localstorage']);
+  const manifestUrl = 'https://example.com/localization/v0.1.0/manifest.json?version=123';
+  assert.equal(new URL(manifest.code, manifestUrl).pathname, '/localization/v0.1.0/plugin.js');
+  assert.equal(new URL(manifest.icon, manifestUrl).pathname, '/localization/v0.1.0/icon.png');
+  const icon = readFileSync(path.join(root, manifest.icon));
+  assert.equal(icon.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(icon.readUInt32BE(16), 400);
+  assert.equal(icon.readUInt32BE(20), 400);
   assert.equal(runtime().opened[0][1], 'index.html');
 });
 
